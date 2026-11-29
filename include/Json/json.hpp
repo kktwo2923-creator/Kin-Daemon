@@ -1133,6 +1133,13 @@ protected:
                                 ++begin;
                             }
                             auto stop = begin;
+                            // 非数字字符(漏引号的值/数组里的 '}'/字母) → 立刻报错退出:
+                            // 旧实现只在 stop>start 时消费, 否则既不推进 begin 也不置 result,
+                            // 外层 while(begin<end && !result) 永久空转(通篇检测 #1)。
+                            if (unlikely(stop == start)) {
+                                result = (int32_t)error::missing_comma;
+                                break;
+                            }
                             if (likely(stop > start)) {
                                 __object_emplace(
                                     last_layer, key,
@@ -1211,6 +1218,13 @@ protected:
                                 ++begin;
                             }
                             auto stop = begin;
+                            // 非数字字符(漏引号的值/数组里的 '}'/字母) → 立刻报错退出:
+                            // 旧实现只在 stop>start 时消费, 否则既不推进 begin 也不置 result,
+                            // 外层 while(begin<end && !result) 永久空转(通篇检测 #1)。
+                            if (unlikely(stop == start)) {
+                                result = (int32_t)error::missing_comma;
+                                break;
+                            }
                             if (likely(stop > start)) {
                                 last_layer.array()->emplace_back(
                                     create_number_ref(string_view_t{start, stop}, allocator));

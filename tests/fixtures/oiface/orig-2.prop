@@ -1,0 +1,3 @@
+ro.build.version=1
+persist.sys.oiface.enable=2
+ro.other=x

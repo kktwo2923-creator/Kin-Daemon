@@ -1,0 +1,125 @@
+package com.ktwo.cts.data
+
+import com.ktwo.cts.root.RootShell
+import org.json.JSONObject
+
+/**
+ * 性能限制组件恢复
+ *
+ * 对应 Scene（com.omarea.vtools）那句提示：
+ *   「检测到系统中可能限制性能的组件，是否将其禁用(重启手机后还原)？」
+ *
+ * Scene 的真实控制路径（从 APK 的 assets/kr-script 读出，见 docs/PerfLimitRestore.md）：
+ *  1) kr-script/qualcomm/msm_perfd_set.sh
+ *       stop perfd
+ *       mixture_hook_file ./kr-script/common/empty /system/vendor/bin/perfd 1
+ *     → 有 Magisk 就往模块里放 0 字节空文件覆盖 perfd（重启后模块消失＝“重启还原”）
+ *  2) kr-script/other/thermal/set.sh
+ *       装 scene_thermal_remover 模块，把 find /system -name "*thermal*" 的命中文件逐个替换为空文件
+ *     kr-script/other/thermal/service.sh
+ *       rm /data/thermal/config/* ; rm /data/vendor/thermal/*
+ *  3) kr-script/oppo/extreme_gt/setup.sh（OPPO/一加专属）
+ *       改写 sys_thermal_control_config*.xml：feature_enable_item=false / *_level_item=-1
+ *       改写 sys_thermal_config.xml：isOpen=0
+ *  4) kr-script/oppo/extreme_gt/service.sh（每次开机跑）
+ *       往所有温区 emul_temp 写 29500/33000（伪造温度），温控读到的永远是 29.5℃
+ *
+ * 本对象做反向恢复：还原被替空的二进制、取消温度模拟（emul_temp 写 0）。
+ * 与守护端 include/PerfLimitRestore.hpp 是同一套逻辑的两条实现。
+ */
+object PerfGuard {
+
+    /** 检测结果。emulWritable = 可写 emul_temp 的温区数（风险面，不是“已被伪造”数）。 */
+    data class State(
+        val clean: Boolean,
+        val replaced: Int,
+        val emptyCfg: Int,
+        val emulWritable: Int,
+    ) {
+        val summary: String
+            get() = when {
+                clean && emulWritable == 0 -> "未发现性能限制项"
+                clean -> "未发现被解除的限制（$emulWritable 个温区可注入，已复位）"
+                else -> "发现 $replaced 个被替空的组件、$emptyCfg 个被清空的配置目录"
+            }
+    }
+
+    private const val SCRIPT = "/data/adb/modules/Kin/kin_perf_restore.sh"
+
+    fun detect(): State? {
+        val out = runCatching { RootShell.execTimed(20, "sh $SCRIPT --json 2>/dev/null") }
+            .getOrDefault("")
+        parseJson(out)?.let { return it }
+        val inline = runCatching { RootShell.execTimed(25, INLINE_DETECT()) }.getOrDefault("")
+        return parseInline(inline)
+    }
+
+    fun restore(): State? {
+        runCatching { RootShell.execTimed(40, "sh $SCRIPT --fix 2>/dev/null") }
+        runCatching { RootShell.execTimed(40, INLINE_FIX()) }
+        return detect()
+    }
+
+    suspend fun setEnabled(ctx: android.content.Context, enable: Boolean): Boolean =
+        KinSettings.updateOverlay(ctx) { raw ->
+            runCatching {
+                val o = JSONObject(raw)
+                val f = o.optJSONObject("Function") ?: JSONObject().also { o.put("Function", it) }
+                val pg = f.optJSONObject("PerfGuard") ?: JSONObject().also { f.put("PerfGuard", it) }
+                pg.put("enable", enable)
+                o.toString()
+            }.getOrDefault(raw)
+        }
+
+    private fun parseJson(s: String): State? {
+        val line = s.lineSequence().firstOrNull { it.trimStart().startsWith("{") } ?: return null
+        return runCatching {
+            val o = JSONObject(line)
+            State(
+                clean = o.optInt("clean", 0) == 1,
+                replaced = o.optInt("replaced", 0),
+                emptyCfg = o.optInt("emptycfg", 0),
+                emulWritable = o.optInt("emul_writable", o.optInt("forged", 0)),
+            )
+        }.getOrNull()
+    }
+
+    private fun parseInline(s: String): State? {
+        if (s.isBlank()) return null
+        fun num(key: String): Int =
+            Regex(key + "=(\\d+)").find(s)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        return State(
+            clean = num("clean") == 1,
+            replaced = num("replaced"),
+            emptyCfg = num("emptycfg"),
+            emulWritable = num("emulWritable"),
+        )
+    }
+
+    // ——— 内联兜底（模块脚本缺失时）。用 D 常量代替 $，彻底避开 Kotlin 模板 ———
+
+    private const val D = "$"
+
+    private fun INLINE_DETECT(): String = listOf(
+        "r=0",
+        "for f in /system/vendor/bin/perfd /vendor/bin/perfd /system/vendor/bin/thermal-engine /vendor/bin/thermal-engine /vendor/bin/thermal-engine-v2; do",
+        "  if [ -f \"${D}f\" ] && [ \"${D}(stat -Lc %s \"${D}f\" 2>/dev/null)\" = \"0\" ]; then r=${D}((r+1)); fi",
+        "done",
+        "e=0",
+        "for d in /data/thermal/config /data/vendor/thermal; do",
+        "  if [ -d \"${D}d\" ] && [ \"${D}(ls -A \"${D}d\" 2>/dev/null | wc -l)\" = \"0\" ]; then e=${D}((e+1)); fi",
+        "done",
+        "w=${D}(find /sys/class/thermal -name emul_temp -writable 2>/dev/null | wc -l)",
+        "c=0",
+        "if [ \"${D}r\" = \"0\" ] && [ \"${D}e\" = \"0\" ]; then c=1; fi",
+        "echo \"clean=${D}c replaced=${D}r emptycfg=${D}e emulWritable=${D}w\"",
+    ).joinToString("\n")
+
+    private fun INLINE_FIX(): String = listOf(
+        "for f in /vendor/bin/perfd /system/vendor/bin/perfd /vendor/bin/thermal-engine /vendor/bin/thermal-engine-v2; do",
+        "  if [ -f \"${D}f.bak\" ] && [ \"${D}(stat -Lc %s \"${D}f\" 2>/dev/null)\" = \"0\" ]; then cp -f \"${D}f.bak\" \"${D}f\"; chmod 0755 \"${D}f\"; fi",
+        "done",
+        "for tz in /sys/class/thermal/thermal_zone*; do [ -w \"${D}tz/emul_temp\" ] && echo 0 > \"${D}tz/emul_temp\" 2>/dev/null; done",
+        "echo done",
+    ).joinToString("\n")
+}

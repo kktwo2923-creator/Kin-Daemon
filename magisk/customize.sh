@@ -239,6 +239,43 @@ install_cts_apk() {
     return 0
 }
 
+# ── ColorOS 专属 system.prop ──
+# Magisk/KernelSU 只自动加载模块根目录的 system.prop；system.prop.coloros 里是 ColorOS(oppo/oplus)
+# 专属 prop, 只能让 ColorOS 用。ColorOS / OxygenOS / realme UI 三者都有 ro.build.version.oplusrom,
+# 故以 ro.oplus.image.my_stock.type(<区域>_<品牌>, 系统更新服务器用作 osType) 区分:
+#   domestic_OnePlus = 国行一加(ColorOS); *_OPPO = ColorOS(含海外)；
+#   其它 *_OnePlus(GDPR_/export_/IN_…) = OxygenOS；*_realme 或有 ro.build.version.realmeui = realme UI。
+# 拿不准(无 oplusrom / my_stock.type 为空或不认识)一律按「不加载」。
+detect_oplus_rom() {
+    _rom=$(getprop ro.build.version.oplusrom 2>/dev/null)
+    _stock=$(getprop ro.oplus.image.my_stock.type 2>/dev/null | tr 'A-Z' 'a-z')
+    if [ -z "$_rom" ]; then echo none; return 0; fi
+    if [ -n "$(getprop ro.build.version.realmeui 2>/dev/null)" ]; then echo realmeui; return 0; fi
+    case "$_stock" in
+        *_realme)         echo realmeui ;;
+        domestic_oneplus) echo coloros ;;
+        *_oneplus)        echo oxygenos ;;
+        *_oppo)           echo coloros ;;
+        *)                echo unknown ;;
+    esac
+}
+
+deploy_coloros_prop() {
+    _os=$(detect_oplus_rom)
+    _st=$(getprop ro.oplus.image.my_stock.type 2>/dev/null)
+    if [ "$_os" = coloros ] && [ -f "$MODPATH/system.prop.coloros" ]; then
+        if cp -f "$MODPATH/system.prop.coloros" "$MODPATH/system.prop"; then
+            ui_print "  ✓ 检测到 ColorOS (my_stock.type=${_st:-<空>}), 已启用 system.prop.coloros → system.prop"
+        else
+            rm -f "$MODPATH/system.prop"
+            ui_print "  ⚠️ system.prop 复制失败, 本次不加载 ColorOS prop"
+        fi
+    else
+        rm -f "$MODPATH/system.prop"
+        ui_print "  ↪ 非 ColorOS (判定=$_os, my_stock.type=${_st:-<空>}), 跳过 system.prop.coloros"
+    fi
+}
+
 ui_print "Kin 安装开始"
 
 ui_print "其他模块保持不变；请在模块管理器中停用冲突的调度模块。"
@@ -248,6 +285,7 @@ rm -f /data/coreturbo_powermode 2>/dev/null
 
 deploy_cts_daemon
 install_cts_apk
+deploy_coloros_prop
 
 # Root-owned executable code must not be writable by other users.
 set_module_permissions() {

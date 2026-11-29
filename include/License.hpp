@@ -25,9 +25,10 @@ inline std::string jsonStr(const std::string& j, const char* name) {
         size_t after = p + pat.size();
         size_t k = after;
         while (k < j.size() && (j[k]==' '||j[k]=='\t'||j[k]=='\n'||j[k]=='\r')) k++;
-        if (k < j.size() && (j[k]==':' || j[k]==',' || j[k]=='}')) {
-            p = j.find(':', k); if (p == std::string::npos) return "";
-            p++;
+        // 只有键名后真的跟冒号才算命中: 旧实现把 ',' / '}' 也当命中, 随后 find(':', k)
+        // 会跳到后面别的键上去, 把别人的值当成这个键的值(auth.json 被手改/格式化时误判付费)。
+        if (k < j.size() && j[k] == ':') {
+            p = k + 1;
             while (p < j.size() && (j[p]==' '||j[p]=='\t'||j[p]=='\n'||j[p]=='\r')) p++;
             if (p >= j.size()) return "";
             if (j[p] == '"') {

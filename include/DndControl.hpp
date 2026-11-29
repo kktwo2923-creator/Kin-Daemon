@@ -30,7 +30,9 @@ public:
         if (engaged_) return;
         const int cur = readZenMode();
         if (cur < 0) return;                        // 读不到就别乱改
-        if (cur == mode) return;                    // 本来就是目标值: 不动, 也不记
+        // 本来就是目标值: 记「在位」但不记原值(还原时不会写), 否则下一拍又会 popen 一次
+        // `settings get` —— 每 2s 起一次 app_process 的代价远超这条规则本身的价值。
+        if (cur == mode) { engaged_ = true; savedValid_ = false; return; }
         if (!writeZenMode(mode)) return;            // 写失败: 不标记, 下次再试
         saved_ = cur;
         savedValid_ = true;
@@ -50,7 +52,7 @@ public:
 
     /** 读当前 zen_mode; -1 = 读不到。 */
     static int readZenMode() {
-        FILE* fp = popen("settings get global zen_mode 2>/dev/null", "r");
+        FILE* fp = popen("timeout -k 1 1 settings get global zen_mode 2>/dev/null", "r");
         if (!fp) return -1;
         char b[32] = {0};
         const size_t n = fread(b, 1, sizeof(b) - 1, fp);
@@ -64,7 +66,7 @@ public:
 
     static bool writeZenMode(int mode) {
         char cmd[64];
-        std::snprintf(cmd, sizeof(cmd), "settings put global zen_mode %d", mode);
+        std::snprintf(cmd, sizeof(cmd), "timeout -k 1 1 settings put global zen_mode %d", mode);
         FILE* fp = popen(cmd, "r");
         if (!fp) return false;
         return pclose(fp) == 0;

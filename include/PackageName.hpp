@@ -23,7 +23,7 @@ inline bool validPackageName(std::string_view name) {
 template<class Read>
 bool readPackageCategory(std::string_view pkg, Read read) {
     if (!validPackageName(pkg)) return false;
-    const std::string cmd = "dumpsys package '" + std::string(pkg) +
+    const std::string cmd = "timeout -k 1 1 dumpsys package '" + std::string(pkg) +
         "' 2>/dev/null | grep -m1 -iE 'categoryHint=|category='";
     read(cmd.c_str());
     return true;

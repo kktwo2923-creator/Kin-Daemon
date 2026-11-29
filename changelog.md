@@ -1,3 +1,19 @@
+# 变更记录
+
+## 261110 · 审查修复
+- `magisk/service.sh` 开机 mode.txt 五档归一化（非法→balance）。
+- `build_pack.py` 去掉 tweetnacl 编译/链接（与 CMake 一致）。
+- `JsonConfig.hpp` 删除 FAS fps 死解析。
+- module.prop version/versionCode → 261110。
+- `customize.sh` 新增 `deploy_coloros_prop`：仅 ColorOS（`ro.oplus.image.my_stock.type` = `domestic_OnePlus` 或 `*_OPPO`）把 `system.prop.coloros` 装为 `system.prop`，其余（OxygenOS / realme UI / 非 oplus / 判不准）不加载。
+- `Json/config*.json` 书写格式统一（规范见 `docs/config-format.md`），只改格式不改值。
+- 模块精简（r3）：删除 `magisk/kinetic_lock.sh`、`magisk/kin_perf_restore.sh`、`magisk/kin_screen_probe.sh`、`magisk/sepolicy.rule`，`build_pack.py` 不再往模块根目录复制 `config.json`；同步 Ktwo 在 r2 包里对 `Json/config_8E.json` 的改动（两处 governor `hmbird`→`scx`）。
+- 风驰调速器统一 scx（r3）：`Json/config_D9300.json` 的 fast/game_heavy/game_lite 档 `gov_c0..c2` 由 `sugov_ext` 改为 `scx`（按 `config_D9400.json` 模板）；`magisk/module.prop` description 加 `261110`；模块包更名为 `OnePlus V Pro 1110.zip`。
+
+## 261104 · 删除 FAS 帧感知调频（死代码清理）
+- P0 起游戏恒由系统（风驰）接管，`fas_enable=false`/`fasBlocked=true` 双重硬关，`AutoFas.hpp` 从未执行。
+- 本次删除 `AutoFas.hpp`、`fas_enable`/`fas_auto_game`/`fas_target_fps` 配置键与全部调用点；
+  `perapp_powermode.txt` 第三列（每游戏目标帧率）不再解析，前两列语义不变。
 # Kin 更新日志
 
 ## 前台检测: 参考 fas-rs/Scene/uperf 的通用化优化

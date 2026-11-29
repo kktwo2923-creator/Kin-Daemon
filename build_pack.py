@@ -38,12 +38,19 @@ VERSION_CODE = int(now.timestamp())
 # Android API level (可由环境变量覆盖, 默认 29 = Android 10, 兼容最广)
 ANDROID_API = os.environ.get("ANDROID_API", "29")
 
+# ── 更新通道(通篇检测 #4/#5) ──
+# module.prop 的 updateJson 与 zipUrl 统一指向自建站(不再指向 raw.githubusercontent, 本机环境不可达)。
+UPDATE_BASE_URL   = os.environ.get("KIN_UPDATE_BASE", "https://ktwo.top:8443")
+UPDATE_JSON_URL   = os.environ.get("KIN_UPDATE_JSON_URL", UPDATE_BASE_URL + "/update.json")
+ZIP_URL_BASE      = os.environ.get("KIN_ZIP_URL_BASE", UPDATE_BASE_URL + "/downloads")
+# 清单验签私钥(ECDSA P-256, 与 App 的 UPDATE_PUBKEY 配套); 不设则不签(App 会记日志跳过)。
+SIGN_KEY_PATH     = os.environ.get("KIN_SIGN_KEY", "")
+
 # Paths
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 MAGISK_DIR = os.path.join(SCRIPT_DIR, "magisk")
 SRC_FILE = os.path.join(SCRIPT_DIR, "src", "main.cpp")
-# Ed25519 授权验证(公有领域 C 实现),需作为独立 C 编译单元参与链接
-CRYPTO_SRC = os.path.join(SCRIPT_DIR, "src", "tweetnacl.c")
+# tweetnacl/g_paid 已撤；与 CMake/build.sh 对齐，不再编译/链接 CRYPTO。
 OUTPUT_DIR = os.path.join(SCRIPT_DIR, "output")
 
 # NDK detection
@@ -171,28 +178,8 @@ def build_binary():
 
     output_bin = os.path.join(OUTPUT_DIR, BINARY_NAME)
 
-    # 先把 tweetnacl.c 以 C 模式单独编成对象文件(C++ 严格模式无法直接编它)。
-    crypto_obj = os.path.join(OUTPUT_DIR, "tweetnacl.o")
-    c_flags = [
-        f"--sysroot={sysroot}",
-        f"--target=aarch64-linux-android{ANDROID_API}",
-        "-x", "c", "-std=c99",
-        "-Os", "-flto",
-        "-fomit-frame-pointer",
-        "-ffunction-sections", "-fdata-sections",
-        "-fvisibility=hidden",
-        f"-I{include_dir}",
-        "-c", CRYPTO_SRC, "-o", crypto_obj,
-    ]
-    log("Compiling crypto (tweetnacl.c, C)...")
-    rc = subprocess.run([clang] + c_flags, capture_output=True, text=True)
-    if rc.returncode != 0:
-        error("Crypto compilation failed!")
-        if rc.stderr:
-            log(rc.stderr)
-        return False
-
-    command = [clang] + cpp_flags + [SRC_FILE, crypto_obj, "-o", output_bin]
+    # 仅编 main.cpp；tweetnacl 源已删，不再单独出 .o（与 CMake 一致）。
+    command = [clang] + cpp_flags + [SRC_FILE, "-o", output_bin]
 
     log(f"Build command: {' '.join(command)}")
     log("Compiling...")
@@ -229,11 +216,7 @@ def copy_to_magisk():
     shutil.copy2(src_bin, dst_bin)
     log(f"Copied binary to: {dst_bin}")
 
-    # Copy config.json
-    src_config = os.path.join(SCRIPT_DIR, "Json", "config.json")
-    dst_config = os.path.join(MAGISK_DIR, "config.json")
-    shutil.copy2(src_config, dst_config)
-    log(f"Copied config to: {dst_config}")
+    # 模块根目录不再放 config.json(261110-r3 起移除): 脚本/App 只用 config/ 子目录下的配置。
 
     # Copy Kin.apk(随包安装的 App)。来源优先级:环境变量 CTS_APK > cts 仓库默认产物路径。
     # 找不到新 APK 时跳过——沿用已入库的 magisk/Kin.apk。
@@ -301,7 +284,6 @@ def pack_magisk():
         for path in sorted((Path(SCRIPT_DIR) / "Json").glob("*")):
             if path.is_file() and path.suffix in (".json", ".txt"):
                 files["config/" + path.name] = path.read_bytes()
-        files["config.json"] = (Path(SCRIPT_DIR) / "Json/config.json").read_bytes()
         prop = files["module.prop"].decode("utf-8").splitlines()
         old_codes = [int(line.split("=", 1)[1]) for line in prop if line.startswith("versionCode=")]
         version = max(VERSION_CODE, max(old_codes, default=0) + 1)
@@ -323,10 +305,117 @@ def pack_magisk():
                 raise ValueError("Archive validation failed")
         os.replace(temporary, zip_path)
         success(f"Output: {zip_path}")
+        # 生成签名更新清单(失败不挡打包主流程, 但要明确警告)。
+        if not emit_update_json(zip_path, files, version):
+            error("update.json / api-version.json 生成失败(更新通道不可用; 检查 KIN_SIGN_KEY 与 openssl)")
         return True
     except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
         temporary.unlink(missing_ok=True)
         error(f"Failed to create ZIP: {exc}")
+        return False
+
+# ============ 更新清单(#4/#5) ============
+def _sha256_file(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def _first_log_section(text):
+    """取 updatelog 第一个 `─` 分节(最新发布说明), 去掉分隔线/首尾空行。"""
+    lines = [l.rstrip() for l in text.splitlines()]
+    out, in_block = [], False
+    for l in lines:
+        if "────" in l:
+            if not in_block:
+                in_block = True
+                continue
+            break
+        if in_block:
+            out.append(l)
+    return "\n".join([l for l in out if l.strip()]).strip()
+
+def _canonical_json(obj):
+    import json
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+def emit_update_json(zip_path, files, version):
+    """同时产出:
+      update.json       —— Magisk/KernelSU 管理器读的版本描述(version/versionCode/zipUrl/changelog)
+      api-version.json  —— App /api/version 的同构负载(data 三通道 + 每通道 sha256), 顶层带 ECDSA sig
+    """
+    import json
+    try:
+        log_text = files.get("updatelog.txt", b"").decode("utf-8")
+        changelog = _first_log_section(log_text) or f"build {version}"
+        # Magisk 清单: versionCode 必须与 module.prop 同一命名空间(#4: 用打包求出的 version)。
+        update = {
+            "version": str(version),
+            "versionCode": int(version),
+            "zipUrl": f"{ZIP_URL_BASE}/{zip_path.name}",
+            "changelog": changelog,
+        }
+        (Path(OUTPUT_DIR) / "update.json").write_text(
+            json.dumps(update, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        # App 清单: 三通道(App/守护二进制/模块) + 每通道 sha256(内容级完整性)。
+        # 注意: App 的 version_code 由构建方注入(这里取 env 或 0=不带 App 通道)。
+        parts = {}
+        app_vc = int(os.environ.get("KIN_APP_VERSION_CODE", "0"))
+        if app_vc > 0 and (Path(OUTPUT_DIR) / "Kin.apk").exists() or (Path(MAGISK_DIR) / "Kin.apk").exists():
+            apk_path = Path(OUTPUT_DIR) / "Kin.apk"
+            if not apk_path.exists():
+                apk_path = Path(MAGISK_DIR) / "Kin.apk"
+            parts["app"] = {
+                "version_code": app_vc,
+                "version_name": os.environ.get("KIN_APP_VERSION_NAME", ""),
+                "changelog": changelog,
+                "download_url": f"{ZIP_URL_BASE}/Kin.apk",
+                "size": apk_path.stat().st_size,
+                "sha256": _sha256_file(apk_path),
+                "force_update": False,
+            }
+        parts["daemon"] = {
+            "version_code": int(version),
+            "version_name": str(version),
+            "changelog": changelog,
+            "download_url": f"{ZIP_URL_BASE}/Kinetic",
+            "size": (Path(OUTPUT_DIR) / BINARY_NAME).stat().st_size,
+            "sha256": _sha256_file(Path(OUTPUT_DIR) / BINARY_NAME),
+            "force_update": False,
+        }
+        parts["module"] = {
+            "version_code": int(version),
+            "version_name": str(version),
+            "changelog": changelog,
+            "download_url": f"{ZIP_URL_BASE}/{zip_path.name}",
+            "size": zip_path.stat().st_size,
+            "sha256": _sha256_file(zip_path),
+            "force_update": False,
+        }
+        payload = {"code": 0, "success": True, "data": parts}
+        if SIGN_KEY_PATH:
+            try:
+                canon = _canonical_json(payload["data"]).encode("utf-8")
+                sig_path = Path(OUTPUT_DIR) / ".sig.der"
+                subprocess.run(
+                    ["openssl", "dgst", "-sha256", "-sign", SIGN_KEY_PATH, "-out", str(sig_path)],
+                    input=canon, check=True, capture_output=True,
+                )
+                import base64
+                payload["sig"] = base64.b64encode(sig_path.read_bytes()).decode("ascii")
+                sig_path.unlink(missing_ok=True)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                error(f"清单签名失败: {exc}")
+                return False
+        (Path(OUTPUT_DIR) / "api-version.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        log(f"update.json -> {UPDATE_JSON_URL}; api-version.json(sha256{'+sig' if SIGN_KEY_PATH else ''})")
+        return True
+    except OSError as exc:
+        error(f"写更新清单失败: {exc}")
         return False
 
 # ============ Clean ============

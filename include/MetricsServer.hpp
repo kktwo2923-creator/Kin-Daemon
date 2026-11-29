@@ -35,7 +35,6 @@
 #include <time.h>
 #include <poll.h>
 #include <cctype>
-#include <endian.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -44,6 +43,7 @@
 #include "Utils.hpp"
 #include "Logger.hpp"
 #include "Soc.hpp"
+#include "RuntimeHints.hpp"
 #include <memory>
 
 // 项目头(Utils.hpp 里 `using namespace LibUtils`)在全局注入了同名定宽整型, 直接写 ku64 会歧义;
@@ -51,6 +51,18 @@
 using ku8  = std::uint8_t;
 using ku32 = std::uint32_t;
 using ku64 = std::uint64_t;
+
+// 小端序列化: 不用 <endian.h> 的 htole64 —— JsonConfig.hpp 里的 `using namespace qlib`
+// 会向全局作用域注入 qlib::uint64_t(unsigned long long), 与 glibc/musl 的 uint64_t
+// (unsigned long) 在 endian.h 的声明点冲突, 主机端直接编译失败(bionic 的 uint64_t 恰好
+// 也是 unsigned long long, 所以只有 NDK 能过)。这里用编译器内建宏, 零依赖且不受命名空间污染。
+static inline ku64 kinHtole64(ku64 v) {
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return __builtin_bswap64(v);
+#else
+    return v;
+#endif
+}
 
 // ── Metric 式共享内存环形缓冲区(单生产者=守护, 多消费者=各 App 只读) ──
 // 布局(全 8 字节对齐, 便于 App 端 VarHandle 原子读):
@@ -128,14 +140,25 @@ public:
         if (!started_.compare_exchange_strong(expected, true)) return;
         stopping_.store(false, std::memory_order_relaxed);
         stopFd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        cfgFd_  = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);   // 间隔变化时打断等待
+        kin::gPublishWakeFd.store(cfgFd_);
         publisherThread_ = std::thread([this]() { publisherLoop(); });
         acceptThread_ = std::thread([this]() { acceptLoop(); });
+    }
+
+    // 推流间隔(ms), 0 = 暂停。只改原子 + 敲一下 cfgFd, 不阻塞调用方。
+    // 息屏静默期设为 0: App 不在前台时连 1Hz 的采样都属于纯浪费。
+    void setPublishInterval(int ms) {
+        if (ms < 0) ms = 0;
+        if (intervalMs_.exchange(ms) == ms) return;
+        if (cfgFd_ >= 0) (void)eventfd_write(cfgFd_, 1);
     }
 
     void stop() {
         if (!started_.exchange(false)) return;
         stopping_.store(true, std::memory_order_relaxed);
         if (stopFd_ >= 0) (void)eventfd_write(stopFd_, 1);
+        if (cfgFd_ >= 0)  (void)eventfd_write(cfgFd_, 1);
         int srv;
         {
             std::lock_guard<std::mutex> lk(serverMx_);
@@ -157,6 +180,8 @@ public:
         for (auto& client : clients)
             if (client->thread.joinable()) client->thread.join();
         if (stopFd_ >= 0) { close(stopFd_); stopFd_ = -1; }
+        kin::gPublishWakeFd.store(-1);
+        if (cfgFd_ >= 0)  { close(cfgFd_);  cfgFd_  = -1; }
     }
 
 private:
@@ -168,6 +193,8 @@ private:
     std::atomic<int> serverFd_{-1};
     std::mutex serverMx_;
     int stopFd_ = -1;
+    int cfgFd_  = -1;    // eventfd: setPublishInterval() 用它打断 poll
+    std::atomic<int> intervalMs_{1000};
     std::thread publisherThread_;
     std::thread acceptThread_;
     std::mutex clientMx_;
@@ -203,6 +230,22 @@ private:
     std::string snapLine_;
     ku64 snapSeq_ = 0;
 
+    // 本 App 的 uid(com.ktwo.kin), 缓存一次: 只在 accept 路径用, 不在热循环里查。
+    // 查不到(纯 host 测试环境)返回 -1, 此时只允许 root 客户端。
+    static int packageUid() {
+        static int cached = -2;
+        if (cached == -2) {
+            cached = -1;
+            // stat 数据目录拿 uid: 不需要 fork/popen(守护热路径禁止 fork 外调)。
+            struct stat st{};
+            const char* paths[] = { "/data/user/0/com.ktwo.kin", "/data/data/com.ktwo.kin" };
+            for (const char* p : paths) {
+                if (stat(p, &st) == 0) { cached = (int)st.st_uid; break; }
+            }
+        }
+        return cached;
+    }
+
     static socklen_t fillAddr(sockaddr_un& addr) {
         memset(&addr, 0, sizeof(addr));
         addr.sun_family = AF_UNIX;
@@ -214,22 +257,46 @@ private:
 
     // 唯一生产者: 每秒采一帧 → 写 ring(若可用) → 存最新快照供各客户端线程发送。
     void publisherLoop() {
-        (void)utils_.getTopAppCached(1);   // 预热前台探测的函数内 static(单线程)
+        (void)utils_.getTopAppFast();   // v1.1b: cpuset only — 禁止 publisher 线程 dumpsys
         if (ring_.valid()) log_.Info("MetricsServer: 共享内存环形缓冲已就绪(memfd)");
         long counter = 0;
         while (run_.load(std::memory_order_relaxed) && !stopping_.load(std::memory_order_relaxed)) {
-            reapClients();
-            std::string line = buildSnapshot(counter);
-            ku64 seq = ring_.valid() ? ring_.publish(line.data(), line.size())
-                                         : static_cast<ku64>(counter + 1);
-            {
-                std::lock_guard<std::mutex> lk(snapMx_);
-                snapLine_ = line;
-                snapSeq_ = seq;
+            // 读取共享节奏(scheduler 每 tick 按息屏/后台活动写 gPublishIntervalMs);
+            // 只写不读会让"息屏暂停"变成死开关(通篇检测 #8)。
+            const int iv = kin::gPublishIntervalMs.load(std::memory_order_relaxed);
+            intervalMs_.store(iv, std::memory_order_relaxed);
+            const bool kick = kin::gPublishKick.exchange(0, std::memory_order_relaxed) != 0;
+            if (iv > 0 || kick) {
+                reapClients();
+                std::string line = buildSnapshot(counter);
+                ku64 seq = ring_.valid() ? ring_.publish(line.data(), line.size())
+                                             : static_cast<ku64>(counter + 1);
+                {
+                    std::lock_guard<std::mutex> lk(snapMx_);
+                    snapLine_ = line;
+                    snapSeq_ = seq;
+                }
+                counter++;
             }
-            counter++;
-            for (int i = 0; i < 10 && run_.load(std::memory_order_relaxed); ++i)
-                usleep(100 * 1000);
+            // 一次 poll 等完整个间隔: 旧实现用 10×usleep(100ms), 每秒醒 10 次什么都不做,
+            // 是息屏待机里最纯粹的浪费(864k 次/天)。iv==0 时无限等, 由 setPublishInterval/stop 唤醒。
+            struct pollfd pf[2] = {
+                { cfgFd_, POLLIN, 0 },
+                { stopFd_, POLLIN, 0 },
+            };
+            int nfd = 0;
+            if (cfgFd_ >= 0)  pf[nfd++] = { cfgFd_, POLLIN, 0 };
+            if (stopFd_ >= 0) pf[nfd++] = { stopFd_, POLLIN, 0 };
+            if (nfd == 0) { usleep(iv > 0 ? (useconds_t)iv * 1000 : 1000000); continue; }
+            int pr = poll(pf, (nfds_t)nfd, iv > 0 ? iv : -1);
+            if (pr < 0 && errno == EINTR) continue;
+            // 消费 eventfd 计数, 避免 POLLIN 一直挂着
+            for (int i = 0; i < nfd; ++i) {
+                if (pf[i].revents & POLLIN) {
+                    eventfd_t v = 0;
+                    (void)eventfd_read(pf[i].fd, &v);
+                }
+            }
         }
     }
 
@@ -265,6 +332,22 @@ private:
                 if (errno == EINTR) continue;
                 continue;
             }
+            // 抽象 socket 对任何本机 App 开放 → 必须验对端身份(通篇检测 #11):
+            // 只允许 root 与本 App 自己的 uid。拿不到 SO_PEERCRED 一律拒绝(默认拒绝而非放行)。
+            {
+                struct ucred cred{};
+                socklen_t clen = sizeof(cred);
+                bool ok = false;
+                if (getsockopt(cli, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0) {
+                    ok = (cred.uid == 0) ||
+                         (packageUid() >= 0 && cred.uid == (uid_t)packageUid());
+                }
+                if (!ok) {
+                    log_.Warn("MetricsServer: 拒绝非本 App 的客户端(uid=%d)", (int)cred.uid);
+                    close(cli);
+                    continue;
+                }
+            }
             std::lock_guard<std::mutex> lk(clientMx_);
             if (stopping_.load(std::memory_order_acquire)) {
                 close(cli);
@@ -274,7 +357,12 @@ private:
             client->fd = cli;
             Client* state = client.get();
             clients_.push_back(std::move(client));
+            kin::gMetricsClients.fetch_add(1, std::memory_order_relaxed);
             state->thread = std::thread([this, state]() { serveClient(*state); });
+            // 新客户端: 若当前处于"息屏静默暂停", 先补一帧并把间隔拉到 1s,
+            // 否则 App 连上来会一直空等(要等下一次 scheduler tick 最多 120s 才恢复)。
+            kin::gPublishKick.store(1, std::memory_order_relaxed);
+            setPublishInterval(1000);
         }
         int expected = srv;
         if (serverFd_.compare_exchange_strong(expected, -1)) close(srv);
@@ -339,7 +427,7 @@ private:
             if (seq != 0 && seq != lastSeq) {
                 lastSeq = seq;
                 if (shm) {
-                    ku64 le = htole64(seq);
+                    ku64 le = kinHtole64(seq);
                     if (!writeAll(cli, &le, sizeof(le))) break;   // 8 字节门铃
                 } else {
                     std::string nl = line;
@@ -356,6 +444,7 @@ private:
             client.fd = -1;
         }
         client.done.store(true, std::memory_order_release);
+        kin::gMetricsClients.fetch_sub(1, std::memory_order_relaxed);
     }
 
     // ── 轻量 sysfs 读取 ──
@@ -394,7 +483,7 @@ private:
         struct dirent* e;
         while ((e = readdir(d)) != nullptr) {
             if (strncmp(e->d_name, "thermal_zone", 12) != 0) continue;
-            char tp[128], vp[128];
+            char tp[320], vp[320];
             snprintf(tp, sizeof(tp), "/sys/class/thermal/%s/type", e->d_name);
             std::string type = readOne(tp);
             if (type.empty()) continue;
@@ -425,7 +514,7 @@ private:
             s += k; s.push_back('='); s += clean;
         };
         add("seq", std::to_string(seq));
-        std::string fg = utils_.getTopAppCached(1500);
+        std::string fg = utils_.getTopAppFast();  // v1.1b: 每秒 dumpsys 会在游戏前台 binder 卡死整进程探测链
         if (!fg.empty() && fg != "null") add("fg", fg);
         add("gpuload", readFirst(Soc::kGpuBusy));
         add("gpumhz",  gpuCurRaw());
@@ -441,7 +530,7 @@ private:
                 if (strncmp(e->d_name, "policy", 6) != 0) continue;
                 const char* num = e->d_name + 6;
                 if (!*num) continue;
-                char fp[160], gp[160];
+                char fp[320], gp[320];
                 snprintf(fp, sizeof(fp), "/sys/devices/system/cpu/cpufreq/%s/scaling_cur_freq", e->d_name);
                 snprintf(gp, sizeof(gp), "/sys/devices/system/cpu/cpufreq/%s/scaling_governor", e->d_name);
                 std::string f = readOne(fp);

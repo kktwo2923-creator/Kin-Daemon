@@ -1,6 +1,6 @@
 {
     "meta": {
-        "name": "Kin-8E5",
+        "name": "Kin-8G5",
         "version": "Pro",
         "author": "Ktwo",
         "loglevel": "INFO"
@@ -130,8 +130,8 @@
             "packages": [],
             "freq_min_c0": "384000",
             "freq_max_c0": "2361600",
-            "freq_min_c1": "768000",
-            "freq_max_c1": "1977600",
+            "freq_min_c1": "806400",
+            "freq_max_c1": "1996800",
             "gpu_min_mhz": "160",
             "gpu_max_mhz": "500",
             "CoreOnline": {
@@ -164,10 +164,10 @@
             "mode": "balance",
             "is_game": false,
             "packages": [],
-            "freq_min_c0": "537600",
+            "freq_min_c0": "556800",
             "freq_max_c0": "2611200",
-            "freq_min_c1": "768000",
-            "freq_max_c1": "2880000",
+            "freq_min_c1": "806400",
+            "freq_max_c1": "2841600",
             "gpu_min_mhz": "160",
             "gpu_max_mhz": "600",
             "CoreOnline": {
@@ -192,10 +192,10 @@
             "mode": "performance",
             "is_game": false,
             "packages": [],
-            "freq_min_c0": "787200",
-            "freq_max_c0": "2496000",
-            "freq_min_c1": "883200",
-            "freq_max_c1": "3129600",
+            "freq_min_c0": "806400",
+            "freq_max_c0": "2476800",
+            "freq_min_c1": "921600",
+            "freq_max_c1": "3091200",
             "gpu_min_mhz": "160",
             "gpu_max_mhz": "1100",
             "CoreOnline": {
@@ -220,10 +220,10 @@
             "mode": "fast",
             "is_game": false,
             "packages": [],
-            "freq_min_c0": "1200000",
-            "freq_max_c0": "3628800",
-            "freq_min_c1": "1228800",
-            "freq_max_c1": "4608000",
+            "freq_min_c0": "1152000",
+            "freq_max_c0": "3321600",
+            "freq_min_c1": "1248000",
+            "freq_max_c1": "3800000",
             "gpu_min_mhz": "160",
             "gpu_max_mhz": "1200",
             "CoreOnline": {
@@ -247,6 +247,11 @@
             "model_name": "game_heavy",
             "is_game": true,
             "packages": [
+                "com.tencent.tmgp.pubgmhd",
+                "com.tencent.tmgp.sgame",
+                "com.tencent.tmgp.cod",
+                "com.tencent.tmgp.dfm",
+                "com.tencent.tmgp.speedmobile",
                 "com.miHoYo.Yuanshen",
                 "com.miHoYo.ys.mi",
                 "com.miHoYo.hkrpg",
@@ -275,6 +280,9 @@
                 "com.roblox.client",
                 "com.soulgamechst.majsoul",
                 "com.tencent.lolm",
+                "com.tencent.tmgp.cf",
+                "com.tencent.tmgp.codev",
+                "com.tencent.tmgp.nz",
                 "jp.konami.pesam"
             ],
             "freq_min_c0": "537600",
@@ -298,6 +306,56 @@
             },
             "gov_c1": {
                 "governor": ""
+            }
+        },
+        {
+            "model_name": "game_lite",
+            "is_game": true,
+            "packages": [
+                "com.happyelements.AndroidAnimal",
+                "com.lemon.sjyz",
+                "com.popcap.pvz2cthd",
+                "com.tencent.tmgp.jjds",
+                "com.ywqc.xxnq",
+                "com.netease.dwrg.lite",
+                "com.tencent.tmgp.qz",
+                "com.kiloo.subwaysurf",
+                "com.tencent.gwgo",
+                "com.easygame2022.sheepmatchcn",
+                "com.tencent.tmgp.carrot3dj",
+                "com.qqgame.hlddz",
+                "com.tencent.peng",
+                "com.popcap.pvz2cthdxm",
+                "com.m4399.gamecenter",
+                "com.tencent.tmgp.gnyx",
+                "com.pubg.krmobile",
+                "com.rekoo.pubgm",
+                "com.vng.pubgmobile",
+                "com.riotgames.league.wildrift",
+                "com.netease.sky",
+                "com.tgc.sky.android"
+            ],
+            "freq_min_c0": "556800",
+            "freq_max_c0": "2611200",
+            "freq_min_c1": "806400",
+            "freq_max_c1": "2841600",
+            "gpu_min_mhz": "160",
+            "gpu_max_mhz": "600",
+            "CoreOnline": {
+                "Core0": "1",
+                "Core1": "1",
+                "Core2": "1",
+                "Core3": "1",
+                "Core4": "1",
+                "Core5": "1",
+                "Core6": "1",
+                "Core7": "0"
+            },
+            "gov_c0": {
+                "governor": "walt"
+            },
+            "gov_c1": {
+                "governor": "walt"
             }
         },
         {

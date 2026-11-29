@@ -57,6 +57,10 @@ namespace Config {
     // BgTrim=后台内存软回收(默认关, 同 ASB)。
     namespace SysTune  { inline bool enable = true;  }
     namespace BootTrim { inline bool enable = false; }
+    // 性能限制组件恢复(Scene「检测到系统中可能限制性能的组件」的反向操作)。
+    // 默认开: 出厂即应有厂商性能限制; Scene 之类的工具把它解除后, Kin 在初始化时恢复回去。
+    // enable=true 时在初始化阶段把被替空的 perfd/thermal-engine 还原、清掉伪造的 emul_temp/shell-temp。
+    namespace PerfGuard { inline bool enable = true; }
     namespace BgTrim   { inline bool enable = false; inline int interval_s = 90; }
     // 触控加速(Kin 自研, 不依赖内核 input_boost): 触摸时把各簇 scaling_min 顶到 cpuinfo_max 的
     // level_pct%, 停手 duration_ms 后回落到基础 min。所有模式可用, 默认关。
@@ -91,6 +95,7 @@ namespace Config {
         inline int      learn_rate  = 80;     // 学习率(/1000): dt_alpha×此值/1000(ASB LEARN_RATE_X1000=80)
         inline int      drain_high  = 14;     // 亮屏掉电率(%/h) ≥ 此值视为高耗电(学习 +30)
         inline string_t cool_lean;            // 凉爽且低 alpha 时偏好: "performance"=可冲高; 空/其它=最高 balance
+        inline string_t charge_lean;          // 充电时偏好: "saver"=充电也不把 alpha 压到 450(充电时也省电); 空=默认(朝均衡)
         inline int      battery_bias = 0;     // Smart Battery Bias(ASB): 手动把 Smart 往省电推, 直接加到有效 alpha
                                               //   0=关; 越大越省电、略掉跟手。仅影响 auto/Smart(0..300)。
 
@@ -241,20 +246,21 @@ namespace Config {
         // ── 风驰游戏态 oiface 保活(ColorOS/OxygenOS 系统组件) ──
         // oiface 是 OPPO/OnePlus(风驰内核)游戏调度链的关键系统组件: 它负责游戏场景识别与
         // 性能调度协同, 缺失则风驰游戏态的调度优化失效(频率能拉满但调度协同断链)。
-        // 风驰游戏态(前台显式 game_heavy, 任何全局模式)【进入沿】时拉起 oiface:
-        //   1) 先读 persist.sys.oiface.enable 与 init.svc.oiface
-        //   2) setprop persist.sys.oiface.enable 2, 然后 start oiface
-        // 【退出风驰时还原】进入前的属性值, 并按当时服务是否 running 执行 start 或 stop。
-        //   oiface_keepalive_enable: 总开关; 关掉则本机不碰 oiface, 状态帧里 oiface=0。
-        //   非 OPPO/OnePlus 机型无此服务时可关(避免无效 start 噪音)。
+        // 风驰游戏态(game_heavy + GAMING)【进入沿】时, 只读 /system_ext/etc/build.prop
+        // 首个 persist.sys.oiface.enable 数字原值并条件写回(不得写死 1 或 2):
+        //   已是原值且服务已开 → 零 setprop/start; 偏离则写回原值, 写后仍确认停止才 start 一次。
+        //   原值非法或属性未知 → HOLD, 不覆盖。
+        // 【退出风驰时不还原】—— 用户明确要求 oiface 保持存活(退出游戏也不断链,
+        //    下次进游戏即时可用, 无需重新拉起的延迟)。仅"退 auto 模式"时下次进入会重拉(幂等)。
+        //   oiface_keepalive_enable: 总开关; 非 OPPO/OnePlus 机型无此服务可关(避免无效 start 噪音)
         inline bool     oiface_keepalive_enable = true;
 
-        inline bool     fas_enable     = true;   // 游戏时启用帧感知调频
-        inline int      fas_target_fps = 0;      // 0=会话内自学习目标帧率(snap 30/60/90/120/144/165); >0=固定
-        // 实验性: 帧时辅助进入 GAMING —— 未白名单的【限帧游戏(GPU<90 永不触 GPU 门)】也能进 GAMING 吃 FAS。
-        // 仅当【检测到游戏渲染层(SurfaceView/BLAST) + GPU≥地板 持续 + 亮屏】才认; 面板 measured_fps 高刷滚动也到
-        // ~120, 单看它会把滚动误判成游戏, 故【绝不】用 measured_fps 作进入信号。默认关(需用户显式开)。
-        inline bool     fas_auto_game  = false;  // 默认 OFF: 帧时辅助自动进 GAMING(无白名单); 开则按渲染层+GPU 地板判
+        // ── 主动调频开关(App「智能调度」页的总模式开关) ──
+        // true  = 六状态 FSM 实时调频率界(默认)
+        // false = 不跑 FSM, 只按学习 alpha 在 powersave/balance/performance 之间选整档
+        //         (与 App 文案一致: "仅按学习 alpha 选整档")。
+        // 旧版守护完全没读这个键 —— App 上关掉开关后行为不变, 开关等于假的。
+        inline bool     fsm_enable = true;
         // ── 游戏识别的兜底清单(见 GameList.hpp) ──
         // 大量手游不声明 android:appCategory, 用户也不手动绑画像; 无障碍/类别失效时靠包名清单兜底。
         // 优先级: 用户显式画像 > 系统 category > 本清单。误判可置 false 关掉。
@@ -263,15 +269,11 @@ namespace Config {
         // 默认 OFF: 会改变用户可见的系统行为, 需用户显式开启。
         inline bool     auto_dnd = false;
 
-        // ── 游戏态调速器切换(风驰内核 hm(全名 hmbird)/scx 等) ──
-        // 仅当前台命中 game_heavy(风驰游戏)画像时才切换。进入沿先不动调速器,
-        // 只启动 oiface; 3s 后检查 CPU 调速器是否已是原生风驰内核(hm/hmbird/scx):
-        //   是 → 日志"原生风驰启动成功"(ROM/内核已自动切, 不覆盖);
-        //   否 → 日志失败, 强制切换。目标 = 偏好列表中【本机存在的第一个】(逗号分隔, 逐个对照
-        // scaling_available_governors); 列表全不可用时回退 walt(高通)/sugov_ext(天玑等)。
-        // 离开(换前台/退出智能模式/守护退出)时还原原调速器。
-        // 空 = 功能关。还原是条件写: 若期间外部又改过 governor 则不覆盖(避免和切档/画像打架)。
-        inline string_t gaming_gov = "hm,hmbird,scx";
+        // ── 游戏态调速器(历史键 gaming_gov) ──
+        // 默认空: Kin 不写 scaling_governor(hm/hmbird/scx/walt/sugov_ext); Legacy 强切保持 #if 0。
+        // game_heavy 仍走 applyFengchiHwCaps + 空 governor 窗口(ROM/OIface 接管), 不依赖本键非空。
+        // 旧盘非空值在 auto 路径按关处理(不触发 Kin 强切)。
+        inline string_t gaming_gov = "";
 
         // ── auto 模式按 App 类别(ApplicationInfo.category)的策略层 ──
         // 在 FSM 之上叠加【只压不抬】的封顶钳制: 轻类别(视频/社交/音频)压低大核与 GPU 上限省电;
@@ -421,22 +423,14 @@ namespace Config {
         static constexpr int MAX_PERAPP = 256;
         inline string_t perAppPkg[MAX_PERAPP];
         inline string_t perAppModel[MAX_PERAPP];
-        inline int      perAppFps[MAX_PERAPP] = {0};   // 该 App 的 FAS 目标帧率(0=自动学习); 格式第三列可选
         inline int      perAppCount = 0;
         inline string_t perAppGlobal;              // * 行全局默认，可空
 
         // 多线程读、单线程写，必须 atomic
         inline std::atomic<int> currentMatch{-1};
 
-        // 规则以 '.' 结尾时是字面前缀(点也算进前缀), 不再走通配符。
-        // "com.tencent.tmgp." 匹配 "com.tencent.tmgp.sgame", 不匹配 "com.tencent.tmgpx"。
-        // 即便规则里还有 '*'/'?', 只要它以 '.' 结尾就按字面前缀处理。
-        // 其它规则仍是迭代式通配符: '*' 任意串, '?' 一个字符, 无通配符即精确匹配。
+        // 迭代式通配符匹配，避免递归爆栈
         inline bool matchPackage(const char* pattern, const char* pkg) {
-            if (!pattern || !pkg) return false;
-            const size_t plen = std::strlen(pattern);
-            if (plen > 0 && pattern[plen - 1] == '.')
-                return std::strncmp(pkg, pattern, plen) == 0;
             const char* star = nullptr;   // 上次 '*' 的位置
             const char* mark = nullptr;   // pkg 在那次 '*' 后的起点
             while (*pkg) {
@@ -473,22 +467,30 @@ namespace Config {
             return -1;
         }
 
-        // 该前台包的 FAS 目标帧率覆盖(perapp_powermode.txt 第三列); 无=0=自动学习。
-        // 供 FAS 进入游戏时优先于全局 fas_target_fps 使用(fas-rs 每游戏目标帧率同款)。
-        inline int fasTargetForPkg(const char* pkg) {
-            for (int i = 0; i < perAppCount; i++)
-                if (perAppFps[i] > 0 && matchPackage(perAppPkg[i].c_str(), pkg))
-                    return perAppFps[i];
-            return 0;
-        }
-
-        inline int findMatchingModel(const char* pkg, bool useGlobalFallback = true) {
+        // gameFallback: 可选输出。perapp 写的画像名在模型表里不存在(如旧配置缺 game_lite)、
+        // 走了 "game_* → game_heavy" 兜底时置 true。调用方据此只保留"这是游戏"的语义，
+        // 不要把风驰/uclamp 这类按 modelName 判断的旁路也套上去（否则轻量游戏被当重档调度）。
+        inline int findMatchingModel(const char* pkg, bool useGlobalFallback = true,
+                                     bool* gameFallback = nullptr) {
+            if (gameFallback) *gameFallback = false;
             std::lock_guard<std::recursive_mutex> lk(profileMtx);  // 保护 blacklist/perApp/Models 并发读
             if (isBlacklisted(pkg)) return -1;
             // perapp 优先：config.json 与 perapp 重复时以 perapp 为准
             for (int i = 0; i < perAppCount; i++) {
                 if (matchPackage(perAppPkg[i].c_str(), pkg)) {
                     int idx = findModelByName(perAppModel[i].c_str());
+                    if (idx < 0) {
+                        // 画像名在模型表里不存在时不能直接丢掉这条 perapp 规则：
+                        // App 的画像选择器长期提供 game_lite，而 8E/8E5/8G3/8G5 的出厂 config 与
+                        // 已安装用户的 config.json（升级只补新装，不覆盖用户配置）都只有 game_heavy。
+                        // 结果：用户显式把某游戏绑成「普通游戏」，守护却当成非游戏 —— 不进 GAMING、
+                        // 不套游戏界、不占 top-app uclamp，表现就是"绑了没用"。
+                        // 名字以 game_ 开头时至少保住"这是游戏"这一语义，回退到 game_heavy 的频率界。
+                        if (std::strncmp(perAppModel[i].c_str(), "game_", 5) == 0) {
+                            idx = findModelByName("game_heavy");
+                            if (idx >= 0 && gameFallback) *gameFallback = true;
+                        }
+                    }
                     if (idx >= 0) return idx;
                 }
             }
@@ -506,12 +508,6 @@ namespace Config {
                 if (idx >= 0) return idx;
             }
             return -1;
-        }
-
-        // 游戏库/类别命中但没有自己的 perapp 或 config 包名规则时, 不合成画像。
-        // 显式匹配才有画像下标; 否则调用方跟随全局模式, 不得默认套 game_lite。
-        inline int profileIfExplicit(int explicitMatch) {
-            return explicitMatch >= 0 ? explicitMatch : -1;
         }
     }
 
@@ -535,6 +531,8 @@ namespace Config {
             int selected = matched;
             if (selected < 0 && !perAppGlobal.empty())
                 selected = findModelByName(perAppGlobal.c_str());
+            // mode.txt 与 perapp "*" 都表达"全局档", 两者不一致时由 scheduler 按「谁最后写入」
+            // 裁决(见 modeFileOutranksPerAppGlobal) —— 纯函数这里只报告配置本身的结果。
             return {matched, selected, false, shouldApplyProfile(selected)};
         }
     }

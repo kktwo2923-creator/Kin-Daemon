@@ -138,10 +138,14 @@ battery↔balanced 包络间混合后直接写各簇。频率界常量按 SM8650
 - **仅 `auto` 启用**；`powersave/balance/performance/fast` 完全不变，仍是纯"governor 自主"。
 - FSM **只改频率上下限、不改 governor** → 簇内仍由 walt 自主调频；且有 **DEEP_IDLE/LIGHT_IDLE 显式降档**
   （带降档迟滞与最小驻留），所以会正常降频，不会重现旧场景识别"粘高频"问题。
-- **App 画像优先**：前台命中游戏等画像时 FSM 让位，画像退出再接管。
+- **auto 下 FSM 独占**：不再让位给 App 画像 / 黑名单 / 保活。前台变化只用于喂 `gameHint`
+  （perapp 画像、游戏清单、帧时辅助）；`perapp` 与黑名单只在非 auto 档生效。
+  （旧文档写的是"画像优先、FSM 让位"，与实现相反，已更正。）
 - **预热宽限（移植 ASB `balanced_warmup_grace`）**：亮屏会话开头 `fsm_warmup_grace_s`（默认 45s）内**抑制进 SUSTAINED 热降档**，
   避免"刚开游戏/应用的加载发热尖峰"把人卡一下；温度 ≥ `fsm_warmup_bypass_temp`（默认 60℃）则旁路、照常降频，不牺牲热安全。设 0 关闭。
-- 想关掉回到"按 alpha 选整档"：`Function.AutoMode.fsm_enable = false`。
+- 想关掉回到"按 alpha 选整档"：`Function.AutoMode.fsm_enable = false`。此时守护不跑六状态机，
+  按学习 alpha 在 `powersave / balance / performance` 之间整档切换（`auto_status.txt` 里写 `fsm=SMART`），
+  频率界/governor/GPU 直接套该档的完整基础配置。
 
 > **厂商压频保护**：保留检测、遥测和软钳降激进；主动抬高厂商频率上限的功能已停用，旧 `anticlamp_attack_enable` 配置不会重新启用它。
 

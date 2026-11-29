@@ -52,10 +52,9 @@ if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     include_directories(${CMAKE_SOURCE_DIR}/include)
 
     # Source files
-    # tweetnacl.c 是公有领域 Ed25519 实现(授权验证用),作为独立 C 编译单元,保持原样不混入 C++。
+
     set(SOURCES
         src/main.cpp
-        src/tweetnacl.c
     )
 
     # Threads (portable)
@@ -109,39 +108,41 @@ if(BUILD_TESTING AND NOT ANDROID)
     target_link_libraries(kin_test_write_status PRIVATE Threads::Threads)
     add_test(NAME kin_write_status COMMAND kin_test_write_status)
 
-    add_executable(kin_test_auto_status_invalidate tests/test_auto_status_invalidate.cpp)
-    target_include_directories(kin_test_auto_status_invalidate PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/tests)
-    target_link_libraries(kin_test_auto_status_invalidate PRIVATE Threads::Threads)
-    add_test(NAME kin_auto_status_invalidate COMMAND kin_test_auto_status_invalidate)
+    # 手动工具(不进 ctest): 需要可写的 /sdcard/Android/Kin, 验证 mode.txt 的 BOM/空白/大小写归一化。
+    add_executable(kin_tool_mode_parse EXCLUDE_FROM_ALL tests/tool_mode_parse.cpp)
+    target_include_directories(kin_tool_mode_parse PRIVATE ${CMAKE_SOURCE_DIR}/include)
 
-    add_executable(kin_test_match_package tests/test_match_package.cpp)
-    target_include_directories(kin_test_match_package PRIVATE ${CMAKE_SOURCE_DIR}/include)
-    target_compile_definitions(kin_test_match_package PRIVATE KIN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-    target_link_libraries(kin_test_match_package PRIVATE Threads::Threads)
-    add_test(NAME kin_match_package COMMAND kin_test_match_package)
-
-    add_executable(kin_test_fengchi_takeover tests/test_fengchi_takeover.cpp)
-    target_include_directories(kin_test_fengchi_takeover PRIVATE ${CMAKE_SOURCE_DIR}/include)
-    target_link_libraries(kin_test_fengchi_takeover PRIVATE Threads::Threads)
-    add_test(NAME kin_fengchi_takeover COMMAND kin_test_fengchi_takeover)
-
-    add_executable(kin_test_oiface_backup tests/test_oiface_backup.cpp)
-    target_include_directories(kin_test_oiface_backup PRIVATE ${CMAKE_SOURCE_DIR}/include)
-    target_link_libraries(kin_test_oiface_backup PRIVATE Threads::Threads)
-    add_test(NAME kin_oiface_backup COMMAND kin_test_oiface_backup)
-
-    add_executable(kin_test_manual_status tests/test_manual_status.cpp)
-    target_include_directories(kin_test_manual_status PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/tests)
-    target_link_libraries(kin_test_manual_status PRIVATE Threads::Threads)
-    add_test(NAME kin_manual_status COMMAND kin_test_manual_status)
+    add_executable(kin_test_license_json tests/test_license_json.cpp)
+    target_include_directories(kin_test_license_json PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME kin_license_json COMMAND kin_test_license_json)
 
     add_executable(kin_test_config_validation tests/test_config_validation.cpp)
     target_include_directories(kin_test_config_validation PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME kin_config_validation COMMAND kin_test_config_validation)
+    add_executable(kin_test_json_malformed tests/test_json_malformed.cpp)
+    target_include_directories(kin_test_json_malformed PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(kin_test_json_malformed PRIVATE Threads::Threads)
+    add_test(NAME kin_json_malformed COMMAND kin_test_json_malformed)
+    set_tests_properties(kin_json_malformed PROPERTIES TIMEOUT 10)
 
+    add_executable(kin_test_charge_lean tests/test_charge_lean.cpp)
+    target_include_directories(kin_test_charge_lean PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME kin_charge_lean COMMAND kin_test_charge_lean)
+
+
+    add_executable(kin_test_perf_limit_restore tests/test_perf_limit_restore.cpp)
+    target_include_directories(kin_test_perf_limit_restore PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME kin_perf_limit_restore COMMAND kin_test_perf_limit_restore)
+    add_executable(kin_test_screen_state tests/test_screen_state.cpp)
+    target_include_directories(kin_test_screen_state PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME kin_screen_state COMMAND kin_test_screen_state)
     add_executable(kin_test_restore_policy tests/test_restore_policy.cpp)
     target_include_directories(kin_test_restore_policy PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME kin_restore_policy COMMAND kin_test_restore_policy)
+
+    add_executable(kin_test_oiface_restore tests/test_oiface_restore.cpp)
+    target_include_directories(kin_test_oiface_restore PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME kin_test_oiface_restore COMMAND kin_test_oiface_restore)
 
     add_executable(kin_test_presence_cache tests/test_presence_cache.cpp)
     target_include_directories(kin_test_presence_cache PRIVATE ${CMAKE_SOURCE_DIR}/include)

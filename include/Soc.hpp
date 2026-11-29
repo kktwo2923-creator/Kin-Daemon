@@ -1,7 +1,7 @@
 // Kin SoC 适配层 (HAL)
 //
 // 把所有"机型 / 平台相关"的 sysfs 路径与参考常量集中到这一个文件 —— 适配新平台
-// (MTK / 其它骁龙)只需在这里增改候选项, 不必动 AutoMode / AutoFsm / AutoFas 里的算法逻辑。
+// (MTK / 其它骁龙)只需在这里增改候选项, 不必动 AutoMode / AutoFsm 里的算法逻辑。
 //
 // 设计约定:
 //   - 路径一律给"候选列表"(nullptr 结尾), 运行时逐个探测、命中即用 —— 所以为不同平台多写
@@ -40,6 +40,30 @@ namespace Soc {
     };
 
     // ── 屏幕背光(判亮/灭) ──
+    // 注意: 折叠屏内外两块面板各有独立 backlight 设备, 不能只取第一个可读节点并缓存 ——
+    // 详见 include/ScreenState.hpp 的说明。这里只列"单个候选面板"的目录, 由 ScreenState
+    // 的多面板汇总逻辑决定最终亮/灭。
+    // panel0/panel1/panel2 = 折叠屏的内屏/外屏/副屏(按 OEM 命名习惯);
+    // lcd-backlight / backlight = 传统单面板机型; dpms 由 ScreenState 兜底。
+    inline constexpr const char* const kScreenBacklightDirs[] = {
+        "/sys/class/backlight/panel0-backlight",
+        "/sys/class/backlight/panel1-backlight",
+        "/sys/class/backlight/panel2-backlight",
+        "/sys/class/leds/lcd-backlight",
+        "/sys/class/backlight/backlight",
+        nullptr,
+    };
+
+    // DRM 连接器的 dpms 节点(某些机型没有 backlight 设备, 只有 DRM):
+    // 读到的文本是 "On"/"Off"。
+    inline constexpr const char* const kScreenDpms[] = {
+        "/sys/class/drm/card0-DSI-1/dpms",
+        "/sys/class/drm/card0-DSI-0/dpms",
+        "/sys/class/drm/card0-DSI-2/dpms",
+        nullptr,
+    };
+
+    // 兼容旧名(仍被其它代码引用时的编译期别名)。首项保持与原语义一致。
     inline constexpr const char* const kScreenBacklight[] = {
         "/sys/class/backlight/panel0-backlight/brightness",
         "/sys/class/leds/lcd-backlight/brightness",

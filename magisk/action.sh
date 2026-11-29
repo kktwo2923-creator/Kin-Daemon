@@ -183,7 +183,8 @@ redeploy_cts() {
     fi
     _kp=$(pidof Kinetic); [ -n "$_kp" ] && kill $_kp 2>/dev/null; sleep 1
     if ! pidof Kinetic >/dev/null 2>&1; then
-        LD_LIBRARY_PATH="$MODDIR/lib/arm64:$LD_LIBRARY_PATH" nohup "$MODDIR/Kinetic" >> "$KIN_DIR/log.txt" 2>&1 &
+        # 通篇检测 #18: 用 setsid 把守护放进自己的会话, 否则管理器收尾会把它带走。
+        LD_LIBRARY_PATH="$MODDIR/lib/arm64:$LD_LIBRARY_PATH" setsid "$MODDIR/Kinetic" </dev/null >> "$KIN_DIR/log.txt" 2>&1 &
         # 持锁直到新进程能被 pidof 看到, 避免和 service.sh 的监督循环各拉起一份。
         sleep 1
     fi

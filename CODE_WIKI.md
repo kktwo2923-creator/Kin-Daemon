@@ -37,7 +37,6 @@
 | **五模式手动调度** | powersave / balance / performance / fast / auto，每模式对应一组 CPU 频率界、cpuset、CFS 参数 |
 | **AutoMode 自学习** | 6 时段 × 工作日/周末共 12 桶，ε-greedy 探索 + 奖励闭环 + 置信门控 + 分级回退 |
 | **6 状态 FSM** | DEEP_IDLE / LIGHT_IDLE / MODERATE / HEAVY / SUSTAINED / GAMING，带迟滞与最小驻留 |
-| **帧感知调度 FAS** | GAMING 态下 P 控制器闭环，依据实测帧率动态收紧/放开大核频率界 |
 | **anti-clamp 对抗** | 检测厂商 msm_performance 压频并主动反写，绕过 OPlus 隐性限频 |
 | **触控加速** | TouchBoost：屏幕触控事件触发瞬时提频 |
 | **线程绑核 / RT 调度** | 按包名+线程名规则下发 `sched_setaffinity` / `SCHED_FIFO/RR` |
@@ -50,7 +49,6 @@
 
 - **零信任厂商节点**：OPlus/MTK 的 horae、game_opt、msm_performance 等节点会被 bind-mount 锁定或主动反写
 - **最大努力回退**：SELinux 规则、共享内存、eBPF、GPU 路径探测全部「能上则上，不能上自动退到文本/socket/默认」
-- **移植优先**：AutoMode/FSM/FAS 三件套均从 ASB 移植，频率界常量取自 `asb_fsm_bounds.generated.h` 并按本机 `cpuinfo_max_freq` 缩放
 - **守护轻量、App 重表达**：守护只做治理与状态上报，所有 UI/卡密交互/远程命令由外置 `Kin.apk` 完成，二者通过 sysfs 文件 + 抽象 socket 解耦
 
 ---
@@ -75,7 +73,6 @@
 │  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘ └──────────┘ │
 │         │                 │                 │                       │
 │  ┌──────▼───────┐  ┌──────▼───────┐  ┌──────▼───────┐ ┌──────────┐ │
-│  │  AutoFsm     │  │  AutoFas     │  │  SysTweaks   │ │ Event    │ │
 │  │  (6态FSM)    │  │  (帧闭环)    │  │  (VM/网络)   │ │ Monitor  │ │
 │  └──────────────┘  └──────────────┘  └──────────────┘ │ (proc    │ │
 │                                                     │  connector│ │
@@ -144,7 +141,6 @@
 │   ├── scheduler.hpp            # 中央协调器 Schedule (2467 行)
 │   ├── AutoMode.hpp             # 自学习 AutoModeCtl (1650 行)
 │   ├── AutoFsm.hpp              # 6 状态 FSM (335 行)
-│   ├── AutoFas.hpp              # 帧感知调度 (358 行)
 │   ├── Config.hpp               # 全局配置中心 (377 行)
 │   ├── JsonConfig.hpp           # config.json 解析 (727 行)
 │   ├── Function.hpp             # 节点写入封装 (921 行)
@@ -201,10 +197,8 @@
 | **中央协调器** | [include/scheduler.hpp](include/scheduler.hpp) | `Schedule` 类，启动 9 线程，统一调度所有子系统 |
 | **AutoMode 自学习** | [include/AutoMode.hpp](include/AutoMode.hpp) | 12 桶学习、置信门控、分级回退、ε-greedy 探索 |
 | **6 状态 FSM** | [include/AutoFsm.hpp](include/AutoFsm.hpp) | 状态评估、频率界计算、迟滞、最小驻留 |
-| **帧感知调度** | [include/AutoFas.hpp](include/AutoFas.hpp) | GAMING 态 P 控制器闭环帧率 |
 | **配置中心** | [include/Config.hpp](include/Config.hpp) | 14 子命名空间全局配置、CatPolicy、AppProfile |
 | **JSON 解析** | [include/JsonConfig.hpp](include/JsonConfig.hpp) | config.json 热重载解析 |
-| **节点写入** | [include/Function.hpp](include/Function.hpp) | cpuset/GPU/CFS/FAS 节点写入封装 |
 | **系统调优** | [include/SysTweaks.hpp](include/SysTweaks.hpp) | VM/TCP/WiFi/BootTrim/BgTrim |
 | **事件监控** | [include/EventMonitor.hpp](include/EventMonitor.hpp) | proc connector fork/exec 事件 |
 | **线程规则** | [include/ThreadRules.hpp](include/ThreadRules.hpp) + [ThreadPriorityRules.hpp](include/ThreadPriorityRules.hpp) | 绑核 + RT 优先级规则匹配 |
@@ -361,31 +355,6 @@ struct Caps {
 | `DOWN_WINDOW` | 5 | 降档需要连续 5 次样本达标（更保守） |
 | `DWELL_GAMING` | 25s | GAMING 态最小驻留 25s，避免抖动 |
 
-### 5.4 `AutoFas`（帧感知调度）
-
-**位置**：[include/AutoFas.hpp](include/AutoFas.hpp)（358 行）
-
-仅在 GAMING 态启用，闭环控制大核频率界以维持目标帧率。
-
-#### 输出结构
-
-```cpp
-struct Out {
-    bool engaged;   // 是否介入
-    int  maxL, maxB; // 调整后的频率界
-};
-```
-
-#### P 控制器
-
-- `KP = 3e-4` —— 比例系数
-- `TIERS[] = {30, 60, 90, 120, 144, 165}` —— 帧率档位
-
-#### 帧源
-
-1. **主**：`Soc::kMeasuredFps` sysfs 节点
-2. **兜底**：`dumpsys SurfaceFlinger --latency`，频率 ≤1Hz
-
 ### 5.5 `Config`（全局配置中心）
 
 **位置**：[include/Config.hpp](include/Config.hpp)（377 行）
@@ -439,7 +408,6 @@ struct Out {
 | `cpusetFunction` | 写 cpuset cgroup.procs / cpus |
 | `gpuFreqControl` | GPU 频率控制（Mali devfreq → qcom kgsl → pwrlevel 兜底） |
 | `CfsSchedOpt` | CFS 调度参数（up/down_rate_limit_us、hispeed_load 等） |
-| `FeasFunc` | FAS 帧感知相关节点 |
 
 #### GPU 路径级联探测
 
@@ -628,7 +596,6 @@ struct Result {
                   (scheduler.hpp)
             ┌──────┬──────┬──────┬──────┬──────┬──────┐
             ▼      ▼      ▼      ▼      ▼      ▼      ▼
-        AutoMode AutoFsm AutoFas Function SysTweaks EventMonitor MetricsServer
             │      │      │      │        │         │              │
             └──────┴──────┴──┬───┴────────┴─────────┘              │
                              ▼                                      │
@@ -857,26 +824,6 @@ autoModeTask (5min)
    └─ 8. 持久化 auto_state.txt
 ```
 
-### 8.2 GAMING 态 FAS 闭环
-
-```
-AutoFsm 进入 GAMING 态 (alpha=1.0, dwell≥25s)
-   │
-   ▼
-AutoFas 启动
-   ├─ 读帧源: Soc::kMeasuredFps (主) / dumpsys SF --latency (兜底≤1Hz)
-   ├─ 计算误差: e = targetFps - measuredFps
-   ├─ P 控制器: Δ = KP * e (KP=3e-4)
-   ├─ 调整 maxB (大核上限)
-   └─ 输出 Out{engaged:true, maxL, maxB}
-   │
-   ▼
-Schedule.writeFsmCaps(Out) → sysfs
-   │
-   ▼
-下一周期 (1s) 闭环
-```
-
 ### 8.3 anti-clamp 对抗
 
 ```
@@ -1036,9 +983,7 @@ threadAllocTask
 
 | 术语 | 全称 / 含义 |
 | --- | --- |
-| **ASB** | AutoSystemBoost，本项目的 AutoMode/FSM/FAS 移植来源 |
 | **FSM** | Finite State Machine，6 状态有限状态机 |
-| **FAS** | Frame Aware Scheduling，帧感知调度 |
 | **anti-clamp** | 反厂商压频，主动对抗 msm_performance 压频 |
 | **proc connector** | Linux NETLINK_CONNECTOR + CN_IDX_PROC，进程事件通知 |
 | **SCM_RIGHTS** | Unix domain socket 传递 fd 的机制，用于 memfd 零拷贝 |

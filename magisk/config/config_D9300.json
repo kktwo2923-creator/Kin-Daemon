@@ -256,21 +256,22 @@
                 "Core7": "1"
             },
             "gov_c0": {
-                "governor": "sugov_ext"
+                "governor": "scx"
             },
             "gov_c1": {
-                "governor": "sugov_ext"
+                "governor": "scx"
             },
             "freq_min_c2": "768000",
             "freq_max_c2": "3250000",
             "gov_c2": {
-                "governor": "sugov_ext"
+                "governor": "scx"
             }
         },
         {
             "model_name": "game_heavy",
             "is_game": true,
             "packages": [
+                "com.tencent.tmgp.cod",
                 "com.miHoYo.Yuanshen",
                 "com.miHoYo.ys.mi",
                 "com.miHoYo.hkrpg",
@@ -296,8 +297,10 @@
                 "com.kurogame.haru.hianime",
                 "com.miHoYo.cloudgames.ys",
                 "com.miHoYo.enterprise.NGHSoD",
+                "com.tencent.tmgp.WePop",
                 "com.netease.x19",
                 "com.netease.mrzh",
+                "com.tencent.tmgp.jdéjà",
                 "com.garena.game.kgvn",
                 "com.dts.freefireth",
                 "com.activision.callofduty.shooter",
@@ -314,6 +317,13 @@
                 "com.pubg.imobile",
                 "com.soulgamechst.majsoul",
                 "com.tencent.lolm",
+                "com.tencent.tmgp.cf",
+                "com.tencent.tmgp.codev",
+                "com.tencent.tmgp.dfm",
+                "com.tencent.tmgp.nz",
+                "com.tencent.tmgp.pubgmhd",
+                "com.tencent.tmgp.sgame",
+                "com.tencent.tmgp.speedmobile",
                 "com.longe.allstarhmt",
                 "com.roblox.client",
                 "jp.konami.pesam"
@@ -323,7 +333,7 @@
             "freq_min_c1": "768000",
             "freq_max_c1": "2850000",
             "gpu_min_mhz": "0",
-            "gpu_max_mhz": "1200",
+            "gpu_max_mhz": "1300",
             "CoreOnline": {
                 "Core0": "1",
                 "Core1": "1",
@@ -335,15 +345,15 @@
                 "Core7": "1"
             },
             "gov_c0": {
-                "governor": "sugov_ext"
+                "governor": "scx"
             },
             "gov_c1": {
-                "governor": "sugov_ext"
+                "governor": "scx"
             },
             "freq_min_c2": "768000",
             "freq_max_c2": "3250000",
             "gov_c2": {
-                "governor": "sugov_ext"
+                "governor": "scx"
             }
         },
         {
@@ -353,15 +363,19 @@
                 "com.happyelements.AndroidAnimal",
                 "com.lemon.sjyz",
                 "com.popcap.pvz2cthd",
+                "com.tencent.tmgp.jjds",
                 "com.ywqc.xxnq",
                 "com.netease.dwrg.lite",
+                "com.tencent.tmgp.qz",
                 "com.kiloo.subwaysurf",
                 "com.tencent.gwgo",
                 "com.easygame2022.sheepmatchcn",
+                "com.tencent.tmgp.carrot3dj",
                 "com.qqgame.hlddz",
                 "com.tencent.peng",
                 "com.popcap.pvz2cthdxm",
                 "com.m4399.gamecenter",
+                "com.tencent.tmgp.gnyx",
                 "com.pubg.krmobile",
                 "com.rekoo.pubgm",
                 "com.vng.pubgmobile",
@@ -386,15 +400,15 @@
                 "Core7": "1"
             },
             "gov_c0": {
-                "governor": "sugov_ext"
+                "governor": "scx"
             },
             "gov_c1": {
-                "governor": "sugov_ext"
+                "governor": "scx"
             },
             "freq_min_c2": "768000",
             "freq_max_c2": "2600000",
             "gov_c2": {
-                "governor": "sugov_ext"
+                "governor": "scx"
             }
         },
         {

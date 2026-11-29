@@ -1,6 +1,6 @@
 {
-  "version": "260807",
-  "versionCode": 260809,
-  "zipUrl": "https://github.com/kktwo2923-creator/CTS-Daemon/releases/download/nightly-main/Kin-module.zip",
-  "changelog": "v260807: App v2.0.3 动画效果+卡片交错入场, Kin守护与模块版本同步"
+  "version": "261104",
+  "versionCode": 261104,
+  "zipUrl": "https://ktwo.top:8443/downloads/Kin-v3.2-20261104.zip",
+  "changelog": "由 build_pack.py 打包时重新生成(勿手改); 此文件仅为仓库占位"
 }
