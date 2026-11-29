@@ -29,7 +29,7 @@ Use it standalone by writing `mode.txt`, or pair it with the GUI front-end [Kin 
 - 🪶 **Minimal frequency model** — only limits + governor parameters; frequency response belongs to the governor
 - 🔋 **Five modes** — `powersave / balance / performance / fast (FengChi) / auto (smart)`, switchable with one command
 - 🎯 **Per-app profiles** — match by package name; games ramp up automatically and restore on exit
-- 🧠 **Smart mode (auto)** — six-state load FSM + self-learned power bias + sleep-schedule learning + questionnaire correction; per-state frequency caps (`fsm_policy`) and per-category caps / core parking (`app_policy`)
+- 🧠 **Smart mode (auto)** — six-state load FSM + self-learned power bias + sleep-schedule learning + questionnaire correction; per-state frequency caps (`fsm_policy`) and per-category caps / core parking (`app_policy`). While `auto` is active the FSM owns CPU policy exclusively: per-app profiles, the blacklist and keep-alive only apply to the manual modes. Setting `fsm_enable=false` degrades it to "smart single-band" mode (learned alpha picks `powersave`/`balance`/`performance`, status file reports `fsm=SMART`).
 - 🎮 **FAS (frame-aware scheduling)** — closed-loop `scaling_max` control from measured FPS while gaming: steady frames → lower clocks to save power, dropped frames → open up instantly
 - 🌀 **FengChi governor switch** — apps profiled as *FengChi game* switch to `hmbird`/`scx` on game entry (fallback `walt`/`sugov_ext`), restored on exit; mutually exclusive with FAS per app
 - **System-level tuning (ported from ASB)** — per-mode VM/network/WiFi tuning and background memory trim

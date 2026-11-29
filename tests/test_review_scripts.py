@@ -106,6 +106,8 @@ class ModuleRegressionTests(unittest.TestCase):
         self.assertIn('is_base "$m"', source)
 
     def test_kinetic_start_lock_is_shared_and_exclusive(self):
+        if not (ROOT / "magisk/kinetic_lock.sh").exists():
+            self.skipTest("magisk/kinetic_lock.sh 已于 261110-r3 移除（Ktwo 决定），启动互斥锁不再随模块发布")
         service = (ROOT / "magisk/service.sh").read_text(encoding="utf-8")
         action = (ROOT / "magisk/action.sh").read_text(encoding="utf-8")
         self.assertIn("kinetic_lock.sh", service)

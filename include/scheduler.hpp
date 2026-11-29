@@ -1,13 +1,18 @@
 #pragma once
 #include <sys/eventfd.h>
+#include "RuntimeHints.hpp"
+#include <deque>
 #include "LibUtils.hpp"
 #include "Function.hpp"
 #include "AutoMode.hpp"
 #include "AutoFsm.hpp"
-#include "AutoFas.hpp"
 #include "SysTweaks.hpp"
+#include "PerfLimitRestore.hpp"
 #include "PolicyResolver.hpp"
 #include "RestorePolicy.hpp"
+#include "OifaceRestore.hpp"
+#include <cstdio>
+#include <sys/wait.h>
 #include "OwnedNode.hpp"
 #include "PresenceCache.hpp"
 #include "ProbeCadence.hpp"
@@ -19,7 +24,6 @@
 #include "DeviceValidation.hpp"
 #include "GameList.hpp"
 #include "DndControl.hpp"
-#include "FengchiTakeover.hpp"
 #include <sys/inotify.h>
 #include <sys/resource.h>
 #include <poll.h>
@@ -79,7 +83,6 @@ private:
     Utils utils;
 
     // 自动模式(mode=auto): autoActive_ 为应用当前模式时发布的门闸, autoModeTask 据此接管/休眠。
-    // 离开 auto 的边沿在 applyCurrentMode 写一帧 auto_status 失效快照, 之后停更, 直到再次进入。
     // autoMode_ 须在 logger 之后声明(成员初始化序), 它持 logger 引用。
     std::atomic<bool> autoActive_{false};
     std::atomic<unsigned long long> configGeneration_{0};
@@ -92,12 +95,12 @@ private:
     long long parkCatSince_ = 0;
     AutoModeCtl autoMode_{logger};
     AutoFsm     autoFsm_{logger};
-    AutoFas     autoFas_{logger};
     kin::DndControl dnd_;            // 游戏态自动免打扰(默认关, config auto_dnd)
     std::string lastModeLogged_;   // 仅在情景模式真正变化时打印, 避免配置重载刷屏
     SysTweaks   sysTweaks_{logger, utils};   // ASB 非 CPU 调优(VM/网络/WiFi/停服务/BG_TRIM)
     DeviceValidation validation_{logger};
     std::string lastAutoTuneMode_;   // G1: auto 档已下发的 SysTune 基础档(powersave/balance/performance), 边沿去重(持 applyMtx)
+    std::string lastSmartBase_;      // fsm_enable=false 的"智能整档"当前已应用的档(边沿去重, 持 applyMtx)
 
     std::string lastTopApp;          // 上一次前台应用包名（用于画像切换去重）
     long long   lastGameCpusetFixMs = 0;  // 游戏档 cpuset 矫正节流: 上次矫正时刻(ms), 防 ping-pong
@@ -107,23 +110,23 @@ private:
     int         heldMissStreak_ = 0;        // 连续未查到保活进程的轮数(查到即清零)
     static constexpr int kHeldMissMax = 3;  // 达到此轮数才判定游戏真退出
     bool        blacklistReleased = false;  // [真黑名单·方案A] 当前是否已对黑名单前台"释放接管"(交还系统)
-    kin::OifaceTakeover oiface_;            // 风驰进入/退出时保存并还原 oiface 属性与服务
-    kin::FengchiPhase fengchiPhase_ = kin::FengchiPhase::Idle;
 
     // App 无障碍服务(AppSwitchService)推送的前台包名 + 接收时刻; 新鲜则优先于 dumpsys, 省 popen。
     // 服务未启用/被杀 → 推送变陈旧 → 自动回退 dumpsys, 不影响"不开 App 也能用"。
     std::mutex  pushMtx_;
     std::string pushedTopApp_;
     std::atomic<long long> lastPushMs_{0};
-    static constexpr long long kPushTtlMs = 30000;  // 推送有效期(ms): 3×心跳(10s), 心跳偶发跳拍不误废
+    static constexpr long long kPushTtlMs = 6000;  // 推送有效期(ms): 3×心跳(2s), 心跳偶发跳拍不误废
     // auto/FSM 快路: getTopAppFast 返回的顶层可能是黑名单(输入法/launcher/systemui 与真 App 同在 top-app)。
     // 黑名单时回退到上一个"非黑名单"前台, 避免拿键盘当前台误报 类=-1。
     // autoModeTask 会在 auto 快路读写它 → 用 fgMtx_ 守护, 防 std::string 数据竞争。
     std::mutex  fgMtx_;
     std::string lastGoodFgPkg_;
     std::atomic<long long> lastFocusProbeMs_{0};  // mFocusedApp 兜底探测限频游标(≥5s, fas-rs 同款兜底)
+    std::atomic<long long> lastBlFocusProbeMs_{0}; // P0: 黑名单推送回退 focus 探测限频(~1s)
     kin::PresenceCache<> lastGoodFgPresence_;
     static constexpr const char* topAppPath = "/sdcard/Android/Kin/topapp.txt";
+    static constexpr const char* storageTopAppPath = "/storage/emulated/0/Android/Kin/topapp.txt";
 
     // ── App 类别缓存(ApplicationInfo.category): 每包名仅 dumpsys 一次, 之后命中缓存 ──
     // 取值: UNDEFINED=-1 GAME=0 AUDIO=1 VIDEO=2 IMAGE=3 SOCIAL=4 NEWS=5 MAPS=6 PRODUCTIVITY=7。
@@ -211,6 +214,11 @@ private:
                 if (strstr(mn, "game"))    return 0;
             }
         }
+        // v1.1b: GameList 视为 GAME，避免 fgCategory→dumpsys。
+        if (Config::AutoMode::gamelist_enable && Config::GameList::contains(pkg.c_str()))
+            return 0;
+        // auto 热路径禁止 dumpsys；无画像/清单则未知类别。
+        if (autoActive_.load()) return -1;
         return fgCategory(pkg);
     }
 
@@ -263,6 +271,7 @@ public:
         // 功耗记录线程(始终运行, 与情景模式无关): 供 App 首页"当前记录"卡片 + 曲线
         threads.emplace_back(thread(&Schedule::powerRecorderTask, this));
         threads.emplace_back(thread(&Schedule::validationTask, this));
+        threads.emplace_back(thread(&Schedule::screenWatchTask, this));
     }
 
     // 每 30s 记一条电池采样到 power_log.txt(原始量, App 自算功率/会话/曲线)
@@ -274,6 +283,24 @@ public:
         }
     }
 
+    // 屏幕状态看门狗: 10s 读一次背光节点, 变化时唤醒 FSM。
+    // 为什么需要单独一条: 息屏 tick 拉到 120s 后, 亮屏最多要等 120s 才回到 2s 节奏 ——
+    // 用户会觉得"一解锁就卡"。10s 轮询 = 8640 次/天, 每次只是一次 pread, 代价远小于这个体验损失。
+    void screenWatchTask() {
+        if (waitStop(6000)) return;
+        int last = -2;
+        while (!shouldExit_.load()) {
+            const int cur = autoMode_.screenState();   // -1=未知, 0=灭, 1=亮
+            if (cur >= 0 && cur != last) {
+                last = cur;
+                kin::gScreenOff.store(cur == 0 ? 1 : 0, std::memory_order_relaxed);
+                logger.Info("屏幕状态: %s", cur ? "亮" : "灭");
+                wakeFsm();
+            }
+            if (waitStop(10000)) break;
+        }
+    }
+
     void validationTask() {
         if (waitStop(12000)) return;
         validation_.run();
@@ -282,7 +309,9 @@ public:
                 unlink(DeviceValidation::requestPath());
                 validation_.run();
             }
-            if (waitStop(2000)) break;
+            // 只是等一个"用户点了校验"的标记文件: 2s 分辨率没有意义(43200 次/天),
+            // 亮屏 10s / 息屏 30s 足够。
+            if (waitStop(autoMode_.screenState() == 0 ? 30000 : 10000)) break;
         }
     }
 
@@ -342,53 +371,6 @@ public:
         }
     }
 
-    // 找包主进程 pid: 扫 /proc/<pid>/cmdline 与包名全等(同 Utils::isPackageRunning 的判法,
-    // 排除 pkg:sub 子进程)。不走 popen/pidof → 无 shell、无命令注入面。找不到返回 -1。
-    int findGamePid(const std::string& pkg) {
-        if (pkg.empty()) return -1;
-        // 进入/换游戏偶尔会在同一前台事件风暴中重复触发；成功 PID 在 1s 内
-        // 足够稳定，避免重复全表扫描 /proc。失败不缓存，确保新启动进程及时可见。
-        static std::mutex pidCacheMtx;
-        static std::string cachedPkg;
-        static int cachedPid = -1;
-        static long cachedAtMs = 0;
-        const long now = nowMs();
-        {
-            std::lock_guard<std::mutex> lk(pidCacheMtx);
-            if (cachedPid > 0 && cachedPkg == pkg && now - cachedAtMs < 1000)
-                return cachedPid;
-        }
-        DIR* d = opendir("/proc");
-        if (!d) return -1;
-        int found = -1;
-        struct dirent* e;
-        while ((e = readdir(d)) != nullptr) {
-            if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
-            bool num = true;
-            for (const char* p = e->d_name; *p; ++p)
-                if (*p < '0' || *p > '9') { num = false; break; }
-            if (!num) continue;
-            char cmdPath[64];
-            FastSnprintf(cmdPath, sizeof(cmdPath), "/proc/%s/cmdline", e->d_name);
-            int cfd = open(cmdPath, O_RDONLY | O_CLOEXEC);
-            if (cfd < 0) continue;
-            char cmd[256] = { 0 };
-            ssize_t cn = read(cfd, cmd, sizeof(cmd) - 1);
-            close(cfd);
-            if (cn <= 0) continue;
-            cmd[cn] = '\0';
-            if (strchr(cmd, ':')) continue;   // pkg:push 之类子进程 → 只要主进程
-            if (pkg == cmd) { found = atoi(e->d_name); break; }
-        }
-        closedir(d);
-        if (found > 0) {
-            std::lock_guard<std::mutex> lk(pidCacheMtx);
-            cachedPkg = pkg;
-            cachedPid = found;
-            cachedAtMs = now;
-        }
-        return found;
-    }
 
     // 同 Function::stopGuards 风格：置位 → 唤醒(cv + eventfd) → join，成员销毁前线程已全部退出
     ~Schedule() {
@@ -405,7 +387,17 @@ public:
             if (t.joinable()) t.join();
         }
         sysTweaks_.restoreAll();
+        { std::lock_guard<std::recursive_mutex> lk(applyMtx); restoreSchedParams(); }  // 线程已 join, 仅串行化状态
         dnd_.release();   // 守护退出/重载: 把免打扰还回用户原值, 别把用户留在静音状态
+        // 频率/GPU 上限复位(通篇检测 #3): FSM 在息屏时会把 scaling_max 压到 25%/GPU 40%,
+        // 析构若只还原 SysTune 而不管这两项, 用户"停掉守护/卸载后手机依然卡"直到重启。
+        // 退出时一律按均衡档恢复(不读 FSM caps, 避免把上一次的限频当基础值带回去)。
+        {
+            std::lock_guard<std::recursive_mutex> lk(applyMtx);
+            autoActive_.store(false);
+            applyBaseMode();
+            onlineAll();
+        }
         if (stopEventFd_ >= 0) {
             close(stopEventFd_);
             stopEventFd_ = -1;
@@ -439,12 +431,36 @@ public:
     // 开机重应用：ROM 的 perf HAL / 开机提频晚于本守护启动, 会把我们应用的频率/调速器顶高,
     // 而去重缓存挡住自愈 → 卡高频, 要手动切模式才好。开机后分几次强制重应用(applyAllConfig
     // 内含 invalidateFreqCache), 等 ROM 稳定。可被析构打断。
+    // 性能限制组件恢复(Scene「检测到系统中可能限制性能的组件」的反向操作)。
+    // 为什么放在初始化而不是每 tick: 这类改动是"一次性的系统状态"(被替空的二进制/伪温度),
+    // 恢复后不需要持续维持; 而 emul_temp 可能被 ROM 再次注入, 故开机后三次重应用里再补一次。
+    void perfLimitRestoreOnce(const char* why) {
+        if (!Config::PerfGuard::enable) return;
+        const kin::perfguard::State before = kin::perfguard::detect();
+        if (before.clean()) return;
+        std::string detail;
+        const int bin = kin::perfguard::restoreReplacedBinaries(&detail);
+        const int thm = kin::perfguard::clearForgedThermal(&detail);
+        const bool sh  = kin::perfguard::clearShellTemp(&detail);
+        const kin::perfguard::State after = kin::perfguard::detect();
+        if (bin || thm || sh) {
+            logger.Info("性能限制恢复(%s): 二进制%d 温区%d shell-temp=%d; 剩余: 替空%d 空目录%d 伪造温区%d",
+                        why, bin, thm, sh ? 1 : 0,
+                        after.replacedCount, after.emptyConfigDirs, after.forgedZones);
+        } else {
+            logger.Debug("性能限制恢复(%s): 检测到 %d 项但节点只读, 保持原状 [%s]",
+                         why, before.replacedCount + before.emptyConfigDirs + before.forgedZones,
+                         detail.c_str());
+        }
+    }
+
     void bootResettleTask() {
         const int delaysMs[] = { 8000, 20000, 45000 };
         for (int d : delaysMs) {
             if (waitStop(d)) return;
             logger.Debug("开机重应用: 覆盖 ROM 开机提频, 强制重应用当前配置");
             applyAllConfig();
+            perfLimitRestoreOnce("boot");
         }
     }
 
@@ -456,8 +472,6 @@ public:
 
     // 传引用避免每次调用 3 个 string_t 堆拷贝
     void FreqWriter(const int Policy, const string_t& MinFreq, const string_t& MaxFreq, const string_t& Governor) {
-        // 风驰接管: 不写 scaling_min/max, 也不写 governor。退出路径会先清掉这个标志再写基础档。
-        if (kin::fengchiHandsOff.load(std::memory_order_acquire) != 0) return;
         std::lock_guard<std::mutex> lock(mtx);
         int cluster = -1;
         for (int i = 0; i < kClusterCount; i++) {
@@ -778,9 +792,9 @@ public:
 
     // 游戏态 governor 放权：只记录 ROM 接管窗口，不写入或还原 scaling_governor。
     // 与动态限频游戏态一致，OIface/ROM/风驰可自行选择 hm/hmbird/scx 等调速器。
+    // P0 系统接管: 空/非空 gaming_gov 均不写 scaling_governor; 窗口仅由 wantGaming 决定。
     void applyGamingGov(bool wantGaming, const char* = "") {
-        const bool enabled = !Config::AutoMode::gaming_gov.empty();
-        gamingGovActive_ = wantGaming && enabled;
+        gamingGovActive_ = wantGaming;
         gamingGovEngaged_ = gamingGovActive_;
     }
 
@@ -1210,179 +1224,92 @@ public:
         }
     }
 
-    // oiface 属性读写。命令本身是固定字符串; setprop 的值只接受最多 8 位数字, 空值单独还原。
-    struct OifaceShell {
-        Schedule* self;
-        std::string readEnable() {
-            char buf[128];
-            self->utils.popenRead("getprop persist.sys.oiface.enable", buf, sizeof(buf));
-            return std::string(buf);
-        }
-        bool readRunning() {
-            char buf[128];
-            self->utils.popenRead("getprop init.svc.oiface", buf, sizeof(buf));
-            char* s = buf;
-            while (*s == ' ' || *s == '\t') ++s;
-            size_t n = std::strlen(s);
-            while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t'))
-                s[--n] = '\0';
-            return std::strcmp(s, "running") == 0;
-        }
-        void setEnable(const char* v) {
-            char out[64];
-            if (!v || !v[0]) {
-                self->utils.popenRead("setprop persist.sys.oiface.enable \"\"", out, sizeof(out));
+    // 风驰游戏态 oiface 保活: 进入风驰沿调用一次(边沿驱动, 非 tick 内重复)。
+    // oiface 是 ColorOS/OxygenOS(风驰内核)游戏调度链的关键系统组件, 缺失则风驰调度协同断链。
+    // 只读 /system_ext/etc/build.prop 首个 persist.sys.oiface.enable 数字原值并条件写回;
+    // 已是原值且已开未偏离则零 setprop/start。取值失败或属性未知则 HOLD，不回退写死 1 或 2。
+    // 【退出风驰不还原】: 用户要求 oiface 保持存活, 退出游戏也不断链(下次进游戏即时可用)。
+    void ensureOifaceAlive() {
+        if (!Config::AutoMode::oiface_keepalive_enable) return;
+
+        struct Sh {
+            bool launched = false;
+            int code = -1;
+            std::string out;
+            bool timedOut() const { return code == 124 || code == 137 || code == 143; }
+            bool ok() const { return launched && code == 0; }
+            std::string trim() const { return kin::trimCopy(out); }
+        };
+        auto run = [](const char* cmd) -> Sh {
+            Sh r;
+            if (!cmd || !cmd[0] || std::strstr(cmd, "dumpsys")) return r;
+            FILE* fp = ::popen(cmd, "r");
+            if (!fp) return r;
+            r.launched = true;
+            char b[256];
+            while (std::fgets(b, sizeof(b), fp)) r.out.append(b);
+            const int st = ::pclose(fp);
+            if (st < 0) r.code = -1;
+            else if (WIFEXITED(st)) r.code = WEXITSTATUS(st);
+            else if (WIFSIGNALED(st)) r.code = 128 + WTERMSIG(st);
+            return r;
+        };
+        auto classifyFrom = [](const Sh& svc, const Sh& pid) {
+            const bool pidOk = pid.launched && !pid.timedOut() && (pid.code == 0 || pid.code == 1);
+            const bool alive = pidOk && !pid.trim().empty();
+            return kin::classifyOifaceService(svc.ok(), svc.trim(), pidOk, alive);
+        };
+        auto rereadLog = [&](const char* tag) {
+            const Sh pr = run("timeout -k 1 1 getprop persist.sys.oiface.enable");
+            const Sh sv = run("timeout -k 1 1 getprop init.svc.oiface");
+            const Sh pid = run("timeout -k 1 1 pidof oiface");
+            logger.Info("%s persist=%s init.svc=%s", tag,
+                        pr.ok() ? pr.trim().c_str() : "?",
+                        sv.ok() ? sv.trim().c_str() : "?");
+            return classifyFrom(sv, pid);
+        };
+
+        const auto orig = kin::readOifaceOrigFromPath(kin::kOifaceBuildPropPath);
+        const Sh pr = run("timeout -k 1 1 getprop persist.sys.oiface.enable");
+        const std::string cur = pr.trim();
+        const Sh sv = run("timeout -k 1 1 getprop init.svc.oiface");
+        const Sh pid = run("timeout -k 1 1 pidof oiface");
+        const auto plan = kin::decideOifaceRestore(orig, pr.ok(), cur, classifyFrom(sv, pid));
+
+        switch (plan.action) {
+        case kin::OifaceAction::HoldInvalidOrig:
+            logger.Info("oiface HOLD: 原值非法或读取失败，不覆盖不 start");
+            return;
+        case kin::OifaceAction::HoldPropUnknown:
+            logger.Info("oiface HOLD: 属性未知，不覆盖不 start");
+            return;
+        case kin::OifaceAction::SkipAlreadyOk:
+            logger.Info("oiface 跳过: 已是原值且服务已开 (orig=%s)", plan.orig.c_str());
+            return;
+        case kin::OifaceAction::SkipServiceUnknown:
+            logger.Info("oiface 跳过: 已是原值但服务未知，不 start (orig=%s)", plan.orig.c_str());
+            return;
+        case kin::OifaceAction::StartOnce:
+            logger.Info("oiface start 一次 (属性已是原值, 服务确认停止, orig=%s)", plan.orig.c_str());
+            run("timeout -k 1 1 start oiface >/dev/null 2>&1");
+            (void)rereadLog("oiface start 后回读");
+            return;
+        case kin::OifaceAction::WriteOrig: {
+            const auto cmd = kin::makeOifaceSetpropCmd(plan.orig);
+            if (!cmd) {
+                logger.Info("oiface HOLD: 原值非纯数字，拒绝拼进 shell");
                 return;
             }
-            if (std::strlen(v) > 8) return;
-            for (const char* p = v; *p; ++p)
-                if (*p < '0' || *p > '9') return;
-            char cmd[96];
-            snprintf(cmd, sizeof(cmd), "setprop persist.sys.oiface.enable %s", v);
-            self->utils.popenRead(cmd, out, sizeof(out));
-        }
-        void start() {
-            char out[64];
-            self->utils.popenRead("start oiface", out, sizeof(out));
-        }
-        void stop() {
-            char out[64];
-            self->utils.popenRead("stop oiface", out, sizeof(out));
-        }
-    };
-
-    void oifaceEnter() {
-        if (!Config::AutoMode::oiface_keepalive_enable) return;
-        OifaceShell ops{this};
-        oiface_.enter(ops, kin::kOifaceBackupPath);
-    }
-
-    // 上次接管没走正常退出时, 备份文件还在。无论本次是否允许保活 oiface, 都先按文件处理:
-    // 有效则写回属性; 写回或读回失败则留着文件; 空的或无效则删除并警告, 不 setprop。
-    void recoverOifaceBackup() {
-        struct Log {
-            Schedule* self;
-            void info(const char* message) { if (message && message[0]) self->logger.Info(message); }
-            void warn(const char* message) { if (message && message[0]) self->logger.Warn(message); }
-        };
-        OifaceShell ops{this};
-        Log log{this};
-        kin::OifaceTakeover::recoverBackup(ops, kin::kOifaceBackupPath, log);
-    }
-
-    void oifaceExit() {
-        OifaceShell ops{this};
-        oiface_.exit(ops);
-    }
-
-    // 显式 perapp/config 命中的 game_heavy。全局 "*" 行不算, 黑名单也不算。
-    bool explicitGameHeavy(const char* pkg, int* explicitIdx) {
-        if (explicitIdx) *explicitIdx = -1;
-        if (!pkg || !pkg[0]) return false;
-        const int idx = Config::AppProfile::profileIfExplicit(
-            Config::AppProfile::findMatchingModel(pkg, false));
-        if (explicitIdx) *explicitIdx = idx;
-        if (idx < 0 || idx >= Config::AppProfile::modelCount) return false;
-        return std::strcmp(Config::AppProfile::Models[idx].modelName.c_str(), "game_heavy") == 0;
-    }
-
-    kin::FengchiEdge syncFengchi(bool active, const char* label) {
-        const kin::FengchiEdge edge = kin::stepFengchi(fengchiPhase_, active);
-        fengchiPhase_ = edge.phase;
-        applyGamingGov(edge.phase == kin::FengchiPhase::Active);
-        if (edge.entered) {
-            kin::fengchiHandsOff.store(1, std::memory_order_release);
-            invalidateFreqCache();
-            if (Config::GpuFreq::enable) {
-                Config::GpuFreq::min_mhz.store(0, std::memory_order_relaxed);
-                Config::GpuFreq::max_mhz.store(0, std::memory_order_relaxed);
+            logger.Info("oiface 写回原值 %s (cur=%s)", plan.orig.c_str(), cur.c_str());
+            run(cmd->c_str());
+            const auto after = rereadLog("oiface 写后回读");
+            if (kin::shouldStartAfterReread(after)) {
+                logger.Info("oiface start 一次 (写后仍确认停止)");
+                run("timeout -k 1 1 start oiface >/dev/null 2>&1");
+                (void)rereadLog("oiface start 后回读");
             }
-            logger.Info("风驰接管: %s", (label && label[0]) ? label : "-");
-            oifaceEnter();
-        } else if (edge.suppressCpuWrites) {
-            kin::fengchiHandsOff.store(1, std::memory_order_release);
-        } else if (edge.exited) {
-            // 先放开写入, 调用方随后才能把基础档 governor/频率写回去。
-            kin::fengchiHandsOff.store(0, std::memory_order_release);
-            logger.Info("恢复基础档");
-            oifaceExit();
-        }
-        return edge;
-    }
-
-    // 只采样并写状态帧。不调用 syncFengchi / applyWithProfile。
-    void publishManualForPkg(const std::string& pkg) {
-        if (pkg.empty() || pkg == "null") {
-            publishManualForeground("", -1, false);
             return;
         }
-        const auto decision = Config::AppProfile::decideForeground(pkg.c_str(), false);
-        int explicitIdx = -1;
-        const bool gameHeavy = !decision.release && explicitGameHeavy(pkg.c_str(), &explicitIdx);
-        publishManualForeground(pkg, decision.release ? -1 : explicitIdx, gameHeavy);
-    }
-
-    // 前台未变。Hooks 只有 publish, 编译期就进不了风驰、也重不下画像。
-    void refreshUnchangedForeground(const std::string& pkg) {
-        struct Hooks {
-            Schedule* self;
-            const std::string* pkg;
-            void publish() { self->publishManualForPkg(*pkg); }
-        } hooks{this, &pkg};
-        kin::onUnchangedForeground(hooks);
-    }
-
-    void publishManualForeground(const std::string& pkg, int explicitIdx, bool gameHeavy) {
-        if (autoActive_.load()) return;
-        const char* profile = "";
-        const char* reason = "global";
-        if (gameHeavy) {
-            profile = "game_heavy";
-            reason = "fengchi_takeover";
-        } else if (explicitIdx >= 0 && explicitIdx < Config::AppProfile::modelCount) {
-            profile = Config::AppProfile::Models[explicitIdx].modelName.c_str();
-            reason = "profile";
-        }
-        const char* mode = conf.mode.c_str();
-        if (conf.mode == "auto" || conf.mode.empty()) mode = "balance";
-        const auto telem = autoMode_.sample();
-        autoMode_.writeManualForeground(mode, pkg.c_str(), profile, reason,
-                                        oiface_.engaged() ? 1 : 0,
-                                        telem.battPct, telem.currentMa, telem.tempC);
-    }
-
-    void publishCurrentManual() {
-        if (autoActive_.load()) return;
-        std::string pkg = getForegroundPkg(false);
-        if (pkg == "null") pkg.clear();
-        int idx = -1;
-        bool heavy = false;
-        if (!pkg.empty()) heavy = explicitGameHeavy(pkg.c_str(), &idx);
-        publishManualForeground(pkg, idx, heavy);
-    }
-
-    // 切到非 auto 时, 前台若已是显式 game_heavy, 保持松手, 不把基础档频率写上去。
-    bool adoptFengchiForeground() {
-        std::string pkg = getForegroundPkg(false);
-        if (pkg.empty() || pkg == "null") return false;
-        int idx = -1;
-        if (!explicitGameHeavy(pkg.c_str(), &idx)) return false;
-        syncFengchi(true, labelForLog(pkg).c_str());
-        Config::AppProfile::currentMatch.store(idx);
-        heldPkg.clear();
-        heldMissStreak_ = 0;
-        lastTopApp = pkg;
-        blacklistReleased = false;
-        publishManualForeground(pkg, idx, true);
-        return true;
-    }
-
-    // auto 退出风驰后, 把 scaling_min 重新放开到硬件最低。上限和 governor 由随后的 writeFsmCaps 写。
-    void restoreAutoMinFloor() {
-        for (int i = 0; i < kClusterCount; i++) {
-            const int pol = Config::Policy::CpuPolicy[i];
-            if (pol < 0) continue;
-            FreqWriter(pol, string_t("0"), string_t(), string_t());
         }
     }
 
@@ -1414,7 +1341,6 @@ public:
 
     // 优先级：AppProfile > Performances；空字段回退到 Performances；GPU/核心仅在画像中定义时才覆盖
     void applyAppProfile(int modelIdx) {
-        if (kin::fengchiHandsOff.load(std::memory_order_acquire) != 0) return;
         if (modelIdx < 0 || modelIdx >= Config::AppProfile::modelCount) {
             // 无匹配画像，回到基础 mode
             applyBaseMode();
@@ -1422,9 +1348,9 @@ public:
         }
 
         const auto& model = Config::AppProfile::Models[modelIdx];
+        // P0: game_heavy 一律空 governor(ROM 接管), 不依赖 gaming_gov 非空。
         const bool romManagedGovernor =
-            strcmp(model.modelName.c_str(), "game_heavy") == 0 &&
-            !Config::AutoMode::gaming_gov.empty();
+            strcmp(model.modelName.c_str(), "game_heavy") == 0;
 
         // 先开核心再写 governor/频率，否则离线核收不到 governor 写入
         {
@@ -1436,6 +1362,9 @@ public:
                 char path[256];
                 bool broughtOnline = false;
                 for (int i = 0; i < kCoreCount; i++) {
+                    // cpu0 永不按配置关闭: 它承载调度主链与最小算力,
+                    // 配置写错 Core0=0 会让整机只剩 7 核且无任何日志(通篇检测 #2)。
+                    if (i == 0) continue;
                     if (model.Online[i] == -1) continue;
                     FastSnprintf(path, sizeof(path), onlinePath, i);
                     utils.WriteInt(path, model.Online[i]);
@@ -1509,7 +1438,6 @@ public:
     }
 
     void applyBaseMode() {
-        if (kin::fengchiHandsOff.load(std::memory_order_acquire) != 0) return;
         // 先上线核心再写 governor/频率，否则离线核收不到 governor 写入
         restoreBaseCoresIfNeeded();
 
@@ -1528,7 +1456,6 @@ public:
 
     // 退出画像时主动还原基础 GPU 频率，否则要等 gpuFreqGuard 最长 15s 才生效
     void applyBaseGpu() {
-        if (kin::fengchiHandsOff.load(std::memory_order_acquire) != 0) return;
         if (!Config::GpuFreq::enable) return;
         JsonConfig::publishGpuSnapshot();
         if (Config::GpuFreq::min_freq.empty() && Config::GpuFreq::max_freq.empty()) {
@@ -1547,7 +1474,6 @@ public:
     }
 
     void Reset() {
-        if (kin::fengchiHandsOff.load(std::memory_order_acquire) != 0) return;
         invalidateFreqCache();
         for (int i = 0; i < kClusterCount; i++) {
             if (Policy::CpuPolicy[i] == -1) continue;
@@ -1585,63 +1511,56 @@ public:
             logger.Warn("情景模式为空，跳过应用配置");
             return;
         }
-        const bool wasAuto = autoActive_.load();
         // 仅在模式真正变化时打 INFO; 配置重载(applyAllConfig)重复进来不刷屏。
         const bool logMode = (conf.mode != lastModeLogged_);
         lastModeLogged_ = conf.mode;
         if (logMode) logger.Info("情景模式: %s 已启用", conf.mode.c_str());
 
         // 自动模式: auto 自成一档。FSM 实时调频, 不加载任何基础档 —— 只放开下限+governor,
-        // 上限交 FSM 持续写。前台已是风驰游戏时先置 handsOff, 下面的 prime 写不进频率节点。
-        if (conf.mode == "auto" && Config::AutoMode::enable) {
-            autoActive_.store(true);
-            Config::AppProfile::currentMatch.store(-1);
-            autoMode_.armAutoStatus();
-            if (logMode) logger.Info("智能档已接管 (FSM 实时调频, 不挂基础档)");
-            std::string fg = getForegroundPkg(false);
-            if (!fg.empty() && fg != "null" && explicitGameHeavy(fg.c_str(), nullptr))
-                syncFengchi(true, labelForLog(fg).c_str());
-            else
-                syncFengchi(false, "进入auto");
-            primeAutoFsm();
+        // 上限交 FSM 持续写。
+        if (conf.mode == "auto") {
+            if (Config::AutoMode::enable) {
+                autoActive_.store(true);
+                if (logMode) logger.Info("智能档已接管 (FSM 实时调频, 不挂基础档)");
+                primeAutoFsm();
+            } else {
+                // readConfig 已把这种组合改成 balance, 正常不会走到这里; 保留兜底以防
+                // 配置在两次读取之间变化。auto 可能停泊过核心, 先全开再套基础档。
+                const bool wasAuto = autoActive_.exchange(false);
+                logger.Warn("mode=auto 但 AutoMode.enable=false → 退回基础档 balance");
+                if (wasAuto) onlineAll();
+                applyWithProfile();
+            }
             return;
         }
 
-        autoActive_.store(false);
-        // 离开 auto 仍先写恰好一帧失效快照(刷新 batt/cur_ma/temp/timestamp)。
-        // 这一帧之后的前台帧由 writeManualForeground 另写, 不恢复 1Hz, 也不拆掉这道闩。
-        // 清 lastTopApp, 让离开 auto 后的第一次评估真正下发画像。
-        // 之后包名不变的评估拍只刷新状态帧, 不再跳过。
-        if (wasAuto) {
-            lastTopApp.clear();
-            const char* inactiveMode = (conf.mode == "auto") ? "balance" : conf.mode.c_str();
-            autoMode_.writeInactiveStatus(autoMode_.sample(), inactiveMode);
-        }
-        // 前台仍是显式 game_heavy: 任何全局模式都继续松手, 不把基础档频率写回去。
-        if (adoptFengchiForeground()) return;
-        syncFengchi(false, "模式切换");
-        if (conf.mode == "auto") {
-            logger.Warn("mode=auto 但 AutoMode.enable=false → 退回基础档 balance");
-            applyWithProfile();
-            publishCurrentManual();
-            return;
-        }
+        // 只有"确实从 auto 退出"时才需要全核上线: auto 是唯一会动态停泊核心的模式
+        // (reconcileAutoCores 按类别 / 临界功率关大核), 而基础档的 CoreOnline 可能整段没配
+        // (全 -1 = 不管理) —— 那种情况下 restoreBaseCoresIfNeeded 的 anyDefined 为假, 一个核
+        // 都不会写, auto 停掉的核就永久离线。普通切档(balance→performance)不该做全开→再关
+        // 的 hotplug 往返(每簇 waitClusterReady 最多 200ms)。
+        const bool wasAuto = autoActive_.exchange(false);
+        if (wasAuto) onlineAll();
         if (conf.mode == "fast" && OfficialMode::enable) {
             Reset();
-            publishCurrentManual();
             return;
         }
         applyWithProfile();
-        publishCurrentManual();
     }
 
     // auto 的 FSM 预置: auto 自成一档, 不加载任何 config 基础档(省电/均衡/性能)。
-    // 只做: 全核在线 + 各簇 governor 兜底 + 放开 scaling_min 到硬件最低(写"0",内核钳到 cpuinfo_min)。
+    // 只做: 全核在线 + 各簇 governor 兜底 + 放开 scaling_min 到本簇 cpuinfo_min_freq
+    // (写实际值而不是 "0": 部分内核拒写 0, 失败后下限会残留上一档的高值)。
     // 下限放开是关键 —— 触摸时内核 input boost 抬下限不会被 FSM 覆盖(FSM 只写上限),闲时频率也能自然落到最低。
     void primeAutoFsm() {
         std::lock_guard<std::recursive_mutex> lk(applyMtx);
         // 配置热重载可在 GAMING 期间重进这里: 下方 FreqWriter 会重写基础 governor,
         // 先把游戏态调速器条件还原并复位状态, 下一 FSM tick(仍在 GAMING)会自动重新切换。
+        // 但"还原"在 P0 之后只是清标志(applyGamingGov 不再真的写 governor) —— 而下面这轮
+        // FreqWriter 会把基础档的 governor(通常是 walt)盖到 ROM 刚切好的风驰(hm/scx)上,
+        // 于是"改个配置就把风驰调度打回 walt", 要等下一次 FSM 进入沿才恢复(甚至不恢复)。
+        // 因此: 进入时若风驰在位, 这一次预置不写 governor(与 writeFsmCaps 的语义一致)。
+        const bool fengchiWasOn = gamingGovActive_ || gamingGovEngaged_;
         applyGamingGov(false, "primeAutoFsm");
         // 还原后 gamingGovActive_=false 但 fengchiActive(循环局部)仍 true → 状态机死区(进入沿要
         // !fengchiActive, 补切要 gamingGovActive_, 还原要 !fengchiActive, 全不满足 → 永远停在 walt)。
@@ -1651,11 +1570,32 @@ public:
         for (int i = 0; i < kClusterCount; i++) {
             int pol = Config::Policy::CpuPolicy[i];
             if (pol < 0) continue;
-            const string_t gov = resolveGovernor(i, Config::Performances::CpuGovernor[i]);
-            FreqWriter(pol, string_t("0"), string_t(), gov);   // 下限=hw-min, 上限留给 FSM, governor 兜底
+            const string_t gov = fengchiWasOn
+                ? string_t()   // 风驰在位: 绝不覆盖 ROM 的调速器
+                : resolveGovernor(i, Config::Performances::CpuGovernor[i]);
+            // 下限放到本簇硬件最低频。旧实现写 "0" 靠内核钳到 cpuinfo_min_freq, 但部分内核
+            // 对 scaling_min_freq 的 0 返回 EINVAL, 写入失败后下限会残留上一档的高值(如性能档
+            // 1.2GHz) —— auto 的最低频被顶住, 闲时也降不到底(费电, 且与"放开下限"的注释相反)。
+            // 直接读节点而不是 clusterHwMinKHz(): 后者读失败会返回 300000 兜底值(恒 >0),
+            // 那样会把 300MHz 写进一台最低频 384MHz 的机器, 被内核拒写后下限反而残留旧高值。
+            char mp[256];
+            FastSnprintf(mp, sizeof(mp),
+                         "/sys/devices/system/cpu/cpufreq/policy%d/cpuinfo_min_freq", pol);
+            const int hwMin = utils.readInt(mp);   // 读不到 = 0
+            if (hwMin > 0) {
+                char mn[16];
+                FastSnprintf(mn, sizeof(mn), "%d", hwMin);
+                FreqWriter(pol, string_t(mn), string_t(), gov);   // 上限留给 FSM, governor 兜底
+            } else {
+                FreqWriter(pol, string_t("0"), string_t(), gov);  // 读不到硬件最低频才退回 0
+            }
         }
         applyBaseGpu();          // GPU 维持开机载入范围, 由 GPU 守护在内自调
         function.FeasFunc(false);
+        // 热重载/重进 auto 会把 Performances 换成 applyBaseModel() 的 balance 占位档并写进硬件。
+        // 智能整档的去重游标必须一起清, 否则下一个 smart tick 因 base == lastSmartBase_ 直接跳过
+        // applyWithProfile —— 用户改的 powersave/performance 档不生效, 状态文件还会报 balance 的值。
+        lastSmartBase_.clear();
     }
 
     // ── G1: auto 档让 SysTune(每档 VM/网络/WiFi) 跟随自学习基础档, 边沿触发(仅变化才下发, 不进逐 tick 写循环)──
@@ -1677,18 +1617,20 @@ public:
     // battery↔balanced 包络直接写各簇频率上下限。仅当无 App 画像接管时驱动; 有画像则让位。
     void autoModeTask() {
         if (waitStop(7000)) return;   // 等系统稳定
+        seedTopAppPush();             // v1.1b: 启动 seed，保证首 tick 有 havePush
+        logger.Info("FSM: autoModeTask 进入主循环 (seed done)");
         std::string lastResolved;
         int lastFsmState = -1;
-        std::string lastLoggedFgPkg_ = "\x01";  // 上次已打印的前台/类别(哨兵值保证首次必打)
+        std::string lastLoggedFgPkg_ = "\x01";  // 上次已为「前台:」INFO 记下的有效包名(哨兵保证首次必打)
+        std::string lastDebugFgKey_ = "\x01";   // Debug/类别门闩用(可记 "-", 避免空包每 tick 重进)
         int lastLoggedFgCat_ = -2;
-        long long lastLogMs_ = 0;     // 上次打印 Info 行的时刻(心跳节拍用)
-        long long lastFasLogMs_ = 0;  // FAS Info 行 ~1Hz 节流游标
+        long long lastLogMs_ = 0;     // 上次进入该日志块的时刻(Debug 心跳节拍用)
         int lastGpuMax = -1;          // 每状态 GPU 上限去重
         bool fengchiActive = false;   // 风驰游戏态是否在位(边沿: 进出沿清 GPU min 去重, 让 FSM 重新接管)
         bool fsmPrimed = false;       // 是否已为 FSM 预置基础档(governor/schedparam/gpu)
-        bool fasWasGaming = false;    // FAS 是否已进入 GAMING 会话(用于进/出沿)
-        std::string fasPkg;           // FAS 会话绑定的游戏包(换包沿=重开会话); 只记非空包
-        int  frameGpuStreak = 0;      // 帧时辅助进入: GPU≥地板 连续 tick 数(防滚动突发误入)
+        bool fsmRan = false;          // 本次 auto 会话里 FSM 是否真的跑过(退出时据此复位状态机)
+        bool smartCleanupDone = false; // 整档模式下 FSM 专属接管项是否已还原(只做一次, 不必每 tick)
+        bool smartActive = false;      // 当前是否处在"智能整档"模式(用它判切换沿, 不拿 lastSmartBase_ 当哨兵)
         // 游戏保活粘滞(对齐基础模式的保活语义): 游戏【进程不死】就一直是游戏状态。
         // 存活判定 = isPackageRunning(/proc 扫描, 标准接口, 不依赖任何机型专属节点), ≥2s 节流。
         std::string stickyGame;       // 在位的粘滞游戏包(空=无)
@@ -1697,16 +1639,16 @@ public:
         bool stickyAliveCache = true; // 节流窗口内复用的存活结果
         while (!shouldExit_.load()) {
             if (!autoActive_.load()) {
-                // 非 auto 不刷新 auto_status, 也不把 FSM cap 当成仍在生效。
-                // 离开 auto 的那一帧失效快照已在 applyCurrentMode 写过, 这里只休眠。
+                // 只用 fsmRan 判定: 整档分支每 tick 都会清 fsmPrimed(为了切回 FSM 时重新 prime),
+                // 拿 fsmPrimed 当条件会让"整档会话退出"永远不复位状态机(残留 GAMING 起跳)。
+                if (fsmRan) { autoFsm_.reset(); fsmRan = false; }
+                smartCleanupDone = false;
+                smartActive = false;
                 lastResolved.clear(); lastFsmState = -1; lastGpuMax = -1; fsmPrimed = false;
-                // 只清本循环的局部标志。共享相位交给 syncFengchi:
-                // 退 auto 时若游戏仍在前台, applyCurrentMode 会保持松手, 这里不能再退出一次。
-                fengchiActive = false;
-                lastLoggedFgPkg_ = "\x01"; lastLoggedFgCat_ = -2; lastLogMs_ = 0;
-                stickyGame.clear();   // 退 auto: 粘滞归零(对称 fasWasGaming)
+                fengchiActive = false;   // 退 auto: 风驰态归零(下次进 auto 不残留)
+                lastLoggedFgPkg_ = "\x01"; lastDebugFgKey_ = "\x01"; lastLoggedFgCat_ = -2; lastLogMs_ = 0;
+                stickyGame.clear();   // 退 auto: 粘滞归零
                 fengchiGovResetPending_ = false;   // 退 auto: 清热重载标志(对称 fengchiActive)
-                if (fasWasGaming) { autoFas_.onExitGaming(); fasWasGaming = false; }
                 // 退出 auto: 退出路径(onModeChanged→primeAutoFsm/online)已按非 auto 档处理核心,
                 // 这里只把去重缓存复位为全 1, 下次进 auto 不因陈旧缓存漏掉一次上线。
                 // 必须持 applyMtx: fileWatch 线程经 onModeChanged→onlineAll 在锁内写同一数组(避免 data race)。
@@ -1719,9 +1661,14 @@ public:
                   applyFpsgo(false);         // 退出 auto: 还原 FPSGO
                   applyCameraHold(false);    // 退出 auto: 相机保持若在位, 条件还原 cpuset/uclamp
                   applyDeepIdleBgUclamp(false);   // 退出 auto: 息屏背景 uclamp 若被我们压过, 条件还原
+                  dnd_.release();            // 退出 auto: 游戏态临时开的"仅优先"必须还回用户原值
                   for (int i = 0; i < kCoreCount; i++) lastAutoOnline_[i] = 1;
-                  lastAutoTuneMode_.clear(); }   // 退出 auto → 清 SysTune 基础档去重, 重进时按当时基础档重下发
-                if (waitStop(3000)) break;
+                  lastAutoTuneMode_.clear();
+                  lastSmartBase_.clear(); }   // 退出 auto → 清 SysTune 基础档去重, 重进时按当时基础档重下发
+                // 退 auto 后的冷却只是防抖, 旧实现等满 3s: 用户"切走又切回"时 autoActive_ 已经是 true,
+                // 这里却还要睡完 3s 才回到循环 —— 期间 FSM 一个上限都没写(游戏里就是卡一下)。
+                // 改成 300ms 短等: waitFsmTick 会被切档的 wakeFsm 立刻打断。
+                if (waitFsmTick(300)) break;
                 continue;
             }
             const unsigned long long tickGeneration = configGeneration_.load(std::memory_order_acquire);
@@ -1731,8 +1678,7 @@ public:
             // 配置热重载在 applyMtx 内重写字符串和策略表；本 tick 复制标量快照，
             // 避免锁外读取配置对象，同时不把慢速前台与 sysfs 探测放进锁内。
             struct AutoTickCfg {
-                bool fasAutoGame;
-                bool fasEnable;
+                bool fsmEnable;
                 bool fsmWeightedLoad;
                 bool gameFpsgo;
                 bool cameraHoldEnable;
@@ -1746,8 +1692,7 @@ public:
             } tickCfg;
             {
                 std::lock_guard<std::recursive_mutex> lk(applyMtx);
-                tickCfg.fasAutoGame = Config::AutoMode::fas_auto_game;
-                tickCfg.fasEnable = Config::AutoMode::fas_enable;
+                tickCfg.fsmEnable = Config::AutoMode::fsm_enable;
                 tickCfg.fsmWeightedLoad = Config::AutoMode::fsm_weighted_load;
                 tickCfg.gameFpsgo = Config::AutoMode::game_fpsgo;
                 tickCfg.cameraHoldEnable = Config::AutoMode::camera_hold_enable;
@@ -1762,8 +1707,18 @@ public:
 
             // 注入前台包名(供 App 发热学习 / 凉爽游戏 / gameHint 复用)。仅亮屏取 —— 息屏省去
             // dumpsys 开销, 且避免把 launcher/null 误学成热 App(息屏温度本就在降)。
+            // v1.1b: 每 tick 读盘保鲜 topapp（inotify 漏事件 / TTL 到期时仍有 havePush）
+            if (mx.screenOn != 0) refreshTopAppPushFromDisk(false);
             const char* foregroundSource = "screen_off";
             std::string fgPkg = (mx.screenOn != 0) ? getForegroundPkg(false, &foregroundSource) : std::string();
+            // v1.1b: 首轮提测需要可见心跳；前台变化仍走下方「前台:」Info。
+            static thread_local int tickLogN = 0;
+            if (tickLogN < 3) {
+                logger.Info("FSM tick: fg=%s src=%s", fgPkg.empty() ? "-" : fgPkg.c_str(), foregroundSource);
+                tickLogN++;
+            } else {
+                logger.Debug("FSM tick: fg=%s src=%s", fgPkg.empty() ? "-" : fgPkg.c_str(), foregroundSource);
+            }
             const std::string observedForeground = fgPkg;
             autoMode_.setForegroundSource(foregroundSource);
             autoMode_.setForegroundApp(fgPkg.c_str());   // 发热学习记【真实焦点】, 粘滞不改写它
@@ -1791,91 +1746,34 @@ public:
                     // fgCategory 的 popen 慢 I/O 留锁外。
                     {
                         std::lock_guard<std::recursive_mutex> lk(applyMtx);
-                        int gm = Config::AppProfile::findMatchingModel(fgPkg.c_str(), false);
+                        bool gameFallback = false;
+                        int gm = Config::AppProfile::findMatchingModel(fgPkg.c_str(), false, &gameFallback);
                         if (gm >= 0 && Config::AppProfile::Models[gm].isGame) {
                             gameHint = true;
                             gameByProfile = true;
-                            fgHeavy = (strcmp(Config::AppProfile::Models[gm].modelName.c_str(),
+                            // 走 game_* 兜底的（旧配置缺 game_lite）只保住"是游戏"，不升级成风驰重档：
+                            // 否则轻量游戏被按 game_heavy 调度（放权 governor + 抬 uclamp），比"不生效"更糟。
+                            fgHeavy = (!gameFallback &&
+                                       strcmp(Config::AppProfile::Models[gm].modelName.c_str(),
                                               "game_heavy") == 0);
                         }
                     }
-                    // App 类别自动识别: 系统标记 category=GAME(0) → 直接判游戏, 无需手动白名单。
-                    // 与白名单取【或】, 独立于实验开关 fas_auto_game; 视频(category=2)等不命中, 不会误入。
-                    // fgCategory 仅首次见该包 popen 一次, 之后命中缓存 → 不增每 tick 开销。
-                    if (!gameHint && fgCategory(fgPkg) == 0) gameHint = true;
-                    // 内置游戏清单兜底(见 GameList.hpp): 系统未声明 appCategory、用户也没绑画像时,
-                    // 靠包名清单识别。不依赖无障碍推送/系统类别, 是这条链路失效时的最后一道保险。
+                    // v1.1b: GameList【先于】fgCategory。fgCategory→dumpsys package 在游戏前台
+                    // binder D 态时会永久堵 FSM（timeout/pclose 救不了）；gnyx 等已在清单内的包
+                    // 绝不能先踩 dumpsys 才轮到清单。
                     if (!gameHint && Config::AutoMode::gamelist_enable &&
                         Config::GameList::contains(fgPkg.c_str())) {
                         gameHint = true;
                         logger.Debug("游戏清单命中: %s", fgPkg.c_str());
                     }
+                    // v1.1b: auto 下不再 fgCategory(dumpsys)；清单/画像已覆盖测试包。
+                    // 手动档仍可通过 resolveCategory→fgCategory 取系统类别。
                 }
-                // ── 多窗口游戏扫描: 小窗/分屏时前台包名只有顶层一个, 但游戏可能在后台可见窗口里。
-                // 遍历所有 visible=true 的 standard Task, 只要有一个命中游戏画像就保持游戏态。
-                // 仅在尚未从 fgPkg 判出游戏时才触发(避免重复 getForegroundCached 开销)。
-                // fgHeavy: 多窗口扫出的 heavy 直接驱动风驰调速器, 与粘滞语义一致。
-                // TTL 按活动度分级(上游 V64 思路, 见 include/ProbeCadence.hpp): 安静时 120s 一次,
-                // 重载/游戏态 8s —— 原来固定 2s, 亮屏期间常驻 0.5 次/秒的 dumpsys。
-                if (!gameHint && mx.screenOn != 0) {
-                    const int mwTtl = kin::multiWindowScanTtlMs(mx.gpuPct, mx.cpuBusy,
-                                                               autoFsm_.state() >= AutoFsm::HEAVY);
-                    Utils::ForegroundSnapshot snap = utils.getForegroundCached(mwTtl);
-                    if (snap.valid) {
-                        std::lock_guard<std::recursive_mutex> lk(applyMtx);
-                        for (const auto& visiblePkg : snap.standardVisible) {
-                            if (visiblePkg.empty() || visiblePkg == "null") continue;
-                            if (Config::AppProfile::isBlacklisted(visiblePkg.c_str())) continue;
-                            if (visiblePkg == fgPkg) continue;   // fgPkg 已检测过
-                            int gm = Config::AppProfile::findMatchingModel(visiblePkg.c_str(), false);
-                            // 清单命中且没有自己的画像时只记 gameHint, 不套 game_lite, 也不改用户配置。
-                            // 没有 perapp/config 规则的游戏跟随全局模式。fgHeavy 仍为 false。
-                            if (gm < 0 && Config::AutoMode::gamelist_enable &&
-                                Config::GameList::contains(visiblePkg.c_str())) {
-                                gameHint = true;
-                                if (fgPkg.empty() || fgPkg == "null") fgPkg = visiblePkg;
-                            }
-                            if (gm >= 0 && Config::AppProfile::Models[gm].isGame) {
-                                gameHint = true;
-                                gameByProfile = true;
-                                bool h = (strcmp(Config::AppProfile::Models[gm].modelName.c_str(),
-                                                 "game_heavy") == 0);
-                                if (h) fgHeavy = true;
-                                // fgPkg 更新为游戏包, 供粘滞/FAS/日志使用
-                                if (!h || fgPkg.empty() || fgPkg == "null")
-                                    fgPkg = visiblePkg;
-                                break;
-                            }
-                        }
-                    }
-                }
-                // 实验性帧时辅助进入(默认关): 限帧游戏 GPU<90 永不触 GPU 门, 这里给一条【非白名单】入口。
-                // 必须同时满足: 开关开 + 亮屏 + GPU≥地板 持续 FRAME_ENTRY_DWELL tick + 检测到游戏渲染层。
-                // 【绝不】用 measured_fps —— 高刷滚动 measured_fps 也到 ~120。视频用 SurfaceView 但 GPU 低, 被地板挡掉。
-                static constexpr int kFrameEntryGpu   = 50;   // GPU 持续地板(视频硬解 GPU 远低于此 → 排除)
-                static constexpr int kFrameEntryDwell = 3;    // ×tick: GPU 地板需连续达到才认(滚动 GPU 是突发, 攒不满)
-                static constexpr int kFrameEntryCpu   = 22;   // CPU 地板(整机 8 核活跃%): 高 GPU+高 CPU=游戏, 高 GPU+低 CPU=视频
-                if (!gameHint && tickCfg.fasAutoGame && mx.screenOn != 0 &&
-                    !fgPkg.empty() && fgPkg != "null" &&
-                    !fgBlacklisted &&
-                    autoFas_.available()) {
-                    // 视频/音频类显式排除: 它们也用 SurfaceView, 渲染层+GPU 地板可能误判, 按系统类别直接挡掉。
-                    const int fcat = fgCategory(fgPkg);   // 命中类别缓存, 不增每 tick popen
-                    if (fcat == 2 || fcat == 1) {         // VIDEO=2 / AUDIO=1 → 绝不自动进 GAMING
-                        frameGpuStreak = 0;
-                    } else {
-                        if (mx.gpuPct >= kFrameEntryGpu) { if (frameGpuStreak < 100000) frameGpuStreak++; }
-                        else                             { frameGpuStreak = 0; }
-                        // ASB V54 相关性兜底: 类别 UNDEFINED 时, 高 GPU 还须高 CPU 才认游戏(排除硬解视频)。
-                        // cpuBusy 未知 -1 则退回原行为(仅渲染层+GPU 地板)。已知类别(非视频)不受 CPU 地板约束。
-                        const bool cpuOk = (fcat != -1) || (mx.cpuBusy < 0) || (mx.cpuBusy >= kFrameEntryCpu);
-                        if (frameGpuStreak >= kFrameEntryDwell && cpuOk &&
-                            autoFas_.hasGameLayer(utils, fgPkg.c_str(), (long)nowMs()))
-                            gameHint = true;   // 复用 gameHint→GAMING 即时确认路径(FSM desired)
-                    }
-                } else {
-                    frameGpuStreak = 0;
-                }
+                // ── 多窗口游戏扫描: 已移除 ──
+                // 它依赖 dumpsys activity 的 visible Task 列表, 而 P0(v1.1b) 之后守护内禁止 dumpsys
+                // (binder D 态会永久堵住 pclose) —— getForegroundCached 恒返回无效快照, 这块等于
+                // 每 tick 白跑一次。小窗/分屏的游戏识别改由「无障碍推送 + 进程存活粘滞」覆盖:
+                // 推送拿的是主应用, 游戏开小窗时进程仍存活 → stickyGame 维持游戏态。
                 // ── 游戏保活粘滞(对齐基础模式): 游戏【进程不死】就一直是游戏状态 ──
                 // 场景: 游戏内开小窗/分屏/回桌面/焦点横跳 —— 只要游戏进程还活着, 本 tick 就按
                 // 「前台=该游戏」处理: 风驰/关核/FAS/类别钳制全部不抖。判定只用两样标准接口:
@@ -1908,10 +1806,13 @@ public:
                             if (Config::AppProfile::isBlacklisted(stickyGame.c_str())) {
                                 revoked = true;
                             } else {
-                                int gm = Config::AppProfile::findMatchingModel(stickyGame.c_str(), false);
+                                bool fb = false;
+                                int gm = Config::AppProfile::findMatchingModel(stickyGame.c_str(), false, &fb);
                                 if (gm >= 0) {
                                     if (!Config::AppProfile::Models[gm].isGame) revoked = true;
-                                    else stickyHeavy = (strcmp(
+                                    // gameFallback: 走 game_* 兜底的只算"是游戏", 不要再升级成 heavy,
+                                    // 否则入口处 A3 的保护会在粘滞接管后 2s 内被绕过(风驰+uclamp 全上)。
+                                    else stickyHeavy = (!fb && strcmp(
                                         Config::AppProfile::Models[gm].modelName.c_str(), "game_heavy") == 0);
                                 }
                             }
@@ -1936,13 +1837,6 @@ public:
                         }
                     }
                 }
-                // 首次进入 FSM: 预置一次(放开下限+governor, 不挂基础档), 之后 FSM 只写上限 scaling_max。
-                // 注意: prime 不再额外调 autoFsm_.update() —— 否则同一份 mx 被喂两次, 把一次真实 tick
-                // 当成两拍升档/gaming 连胜确认, 破坏 UP_WINDOW 迟滞。下方统一只 update 一次。
-                if (!fsmPrimed) {
-                    primeAutoFsm();
-                    fsmPrimed = true;
-                }
                 const int alpha = autoMode_.alphaFor(mx);
                 // 低电是最终 CPU 安全 cap 来源之一；它必须在 FAS/App/boost 候选之后仍然生效。
                 const bool lowBatterySafe = autoMode_.lowBatteryActive(tickCfg.batteryEnable, mx.charging);
@@ -1958,6 +1852,113 @@ public:
                     fsmCpu = mx.cpuPsi;
                 // 前台包类别提前取: GAMING 包名校验与下方类别钳制共用同一份结果(命中缓存, 不增 popen)。
                 const int fgCat = (mx.screenOn != 0 && !fgPkg.empty()) ? resolveCategory(fgPkg) : -1;
+                // ── 智能整档(fsm_enable=false): 不跑六状态机, 只按学习 alpha 选整档 ──
+                // App 的开关文案: "true=六状态实时调频率界; false=仅按学习 alpha 选整档"。
+                // 旧版守护从不读 fsm_enable, 用户关掉后行为完全不变 —— 开关是假的。
+                // 这里直接套 powersave/balance/performance 的完整基础配置(频率界/governor/GPU),
+                // 状态文件写 fsm=SMART, 让 App 仍显示实时数字。
+                if (!tickCfg.fsmEnable) {
+                    const std::string base = autoMode_.decide(mx, alpha);
+                    bool applied = false, skipTick = false;
+                    int maxL = -1, maxB = -1;
+                    {
+                        std::lock_guard<std::recursive_mutex> lk(applyMtx);
+                        if (!autoActive_.load() ||
+                            configGeneration_.load(std::memory_order_acquire) != tickGeneration) {
+                            skipTick = true;   // 出锁后再等: 持 applyMtx 睡会堵住 fileWatch/bootResettle
+                        } else {
+                        // FSM 专属状态归零: 否则切回 fsm_enable=true 时会按残留的游戏/风驰状态起跳
+                        fsmPrimed = false;
+                        smartActive = true;
+                        stickyGame.clear();
+                        Config::AppProfile::currentMatch.store(-1);   // 智能档不套画像
+                        heldPkg.clear();
+                        // 把 FSM 专属的接管项还原掉: 从 FSM 切到整档时这些不跑, 残留会一直生效
+                        // (典型: 游戏里 uclamp=20 一直留着, 之后所有前台都被抬性能下限)。
+                        // 只在进入整档的第一次做: 这些函数虽有内部去重, 但每 tick 调 6 个仍是白跑。
+                        if (!smartCleanupDone) {
+                            applyTopAppUclampMin(0);
+                            applyPowerBoost(-1);
+                            applyFpsgo(false);
+                            applyCameraHold(false);
+                            applyDeepIdleBgUclamp(false);
+                            pwrParkBig_ = false;
+                            dnd_.release();   // 整档不跑 FSM 的 GAMING 判定, 遗留的"仅优先"必须还回去
+                            smartCleanupDone = true;
+                        }
+                        if (base != lastSmartBase_) {
+                            // 只在模型真的加载成功时才记"已应用": 否则 loadBaseModelByName 失败
+                            // (配置里缺 powersave/balance/performance 模型)后档位没变, 却记成已应用,
+                            // 之后同一个 base 再也不会重试。
+                            if (conf.loadBaseModelByName(base.c_str())) {
+                                lastSmartBase_ = base;
+                                // 包一层写批次: 否则状态文件里的 last_write_* 一直是上一次 FSM
+                                // 批次的残留(STATUS_PROTOCOL 说它描述"最近一次 FSM CPU 写批次")。
+                                utils.beginWriteBatch();
+                                applyWithProfile();      // currentMatch<0 → applyBaseMode(该档)
+                                utils.endWriteBatch();
+                                autoMode_.setLastWriteStatus(utils.writeBatchStatus(),
+                                                             utils.writeBatchNodeSummary(),
+                                                             utils.writeBatchFailedNodes());
+                                invalidateFreqCache();
+                                applied = true;
+                            } else {
+                                logger.Warn("智能整档: 基础模型 '%s' 缺失, 保持当前档", base.c_str());
+                            }
+                        }
+                        const auto& l = Config::Performances::MaxFreq[0];
+                        const auto& b = Config::Performances::MaxFreq[1];
+                        if (!l.empty()) maxL = Fastatoi(l.c_str()) / 1000;
+                        if (!b.empty()) maxB = Fastatoi(b.c_str()) / 1000;
+                        }   // else: auto 仍激活且配置代际未变
+                    }
+                    if (skipTick) { if (waitFsmTick(200)) break; continue; }
+                    if (applied)
+                        logger.Info("智能整档: alpha=%d → %s (FSM 已关闭)", alpha, base.c_str());
+                    // SysTune 跟档(与 FSM 路径一致): 整档也要按 powersave/balance/performance 下发 VM/网络调优。
+                    followAutoSysTune(base);
+                    kin::PolicyDecision dec;
+                    dec.policy = base;
+                    dec.reason = "smart_base";
+                    dec.caps.maxL = maxL;
+                    dec.caps.maxB = maxB;
+                    autoMode_.setForegroundApp(observedForeground.c_str());
+                    autoMode_.setForegroundCategory(fgCat);
+                    autoMode_.writeFsmStatus(mx, alpha, "SMART", maxL, maxB, dec, false, false);
+                    // 息屏放慢到 30s(与 FSM 路径一致): 整档模式也要省唤醒, 亮屏才按 2s 追 alpha。
+                    // 夜间安静窗口再拉长到 quiet_night_tick_ms, 与 FSM 路径同一套判定。
+                    int smartTick = (mx.screenOn == 0) ? 30000 : kFsmTickMs;
+                    if (tickCfg.quietNightEnable && mx.screenOn == 0 && !mx.charging &&
+                        autoMode_.inQuietNightWindow())
+                        smartTick = tickCfg.quietNightTickMs;
+                    if (waitFsmTick(smartTick)) break;
+                    continue;
+                }
+                {
+                    // 与 primeAutoFsm()/整档分支共用 lastSmartBase_(std::string 非线程安全):
+                    // primeAutoFsm 在 fileWatch 线程的 applyAllConfig 里也会 clear 它。
+                    // 用 smartActive(本线程局部状态)判"刚从整档切回来", 不再拿 lastSmartBase_ 当哨兵:
+                    // 后者在"整档档位加载失败"时是空的, 会导致漏复位。
+                    std::lock_guard<std::recursive_mutex> lk(applyMtx);
+                    if (smartActive) {
+                        smartActive = false;
+                        // 清掉整档期间没有维护的 FSM 运行时状态(否则 gamingStreak_/cpuEst_ 还是
+                        // 关 FSM 前的残值, 首拍可能直接判 GAMING)。
+                        autoFsm_.reset();
+                        smartCleanupDone = false;   // 下次进整档要重新做一次清理
+                    }
+                    // 去重游标: FSM 路径不需要它; 不清的话下次进整档会因 base 相同而跳过首次应用。
+                    if (!lastSmartBase_.empty()) lastSmartBase_.clear();
+                }
+                // 首次进入 FSM: 预置一次(放开下限+governor, 不挂基础档), 之后 FSM 只写上限 scaling_max。
+                // 只放在 FSM 路径里: 整档分支自己也调 applyBaseMode, 不需要(也不该)每 tick prime ——
+                // 之前它放在两条路径之前, 整档每 tick 清 fsmPrimed 又每 tick 重新 prime, 边沿去重全废。
+                if (!fsmPrimed) {
+                    primeAutoFsm();
+                    fsmPrimed = true;
+                    fsmRan = true;
+                }
+
                 // 上游 V64: 前台已被明确分类为非游戏 → 不让 GPU 单指标把状态推到 GAMING。
                 // gameHint 已成立(画像/系统类别/帧源)或类别未知(-1)时保持旧行为, 未分类的游戏不受影响。
                 const bool fgNotGame = (!gameHint && fgCat >= 0);
@@ -1993,10 +1994,9 @@ public:
                     if (caps.minB > caps.maxB) caps.minB = caps.maxB;
                 }
 
-                // ── FAS(帧感知): 仅【命中游戏画像(inGaming=gameHint) + 亮屏 + 开关 + 帧源可用】时闭环覆盖 scaling_max ──
-                // capsToWrite 默认 = 静态 FSM 上限; FAS 只在 fo.engaged(拿到可信帧率)时下调, 否则保持静态 —— 绝不让游戏变差。
+
+                // FAS(帧感知调频)已删除: P0 起游戏恒由系统(风驰)接管, 帧闭环分支从未启用。
                 AutoFsm::Caps capsToWrite = caps;
-                bool fasEngaged = false;
                 // 每 tick 新建合并器；显式安全 cap 独立保存，不把 FSM 基础值当硬限制。
                 // 下方功率 boost 可调整普通上限，但不能解除已登记的热限制。
                 kin::PolicyResolver policyResolver({capsToWrite.minL, capsToWrite.maxL,
@@ -2004,53 +2004,10 @@ public:
                 // auto 游戏状态 = 命中任何游戏画像(gameHint: isGame 画像/系统游戏类别/帧时辅助),
                 // 不依赖 FSM 状态机(避免进 GAMING 一拍延迟、退出 25s 最小驻留造成的"画像已变但状态没跟"窗口)。
                 const bool inGaming = gameHint;
-                // FAS 现对【任何方式命中游戏画像】生效(含未白名单经 GPU≥90 帧时辅助进入)——
-                // FAS 仅在帧达标时下调 scaling_max(util 上限省电)、掉帧即放开, 且永不超过静态上限,
-                // 故对"已确认是游戏"的 GAMING 态绝不会比现有静态档更差, 反而回收限帧游戏的浪费功耗。
-                // dumpsys 兜底所需的 fgPkg 下方已 setForegroundPkg 注入(GPU 进入的游戏也有前台包)。
-                // 与风驰调速器互斥: 风驰游戏(game_heavy 画像)切到 hmbird/scx 后由内核调度器自主调频,
-                // FAS 再压 scaling_max 会跟它打架 → 风驰【真在位】时 game_heavy 不走 FAS;
-                // 本机没有 hm/hmbird/scx(仅 walt/sugov_ext 回退)时 game_heavy 仍享受 FAS。
-                // 非风驰游戏(game_lite/GPU 进入)照常 FAS。显式 game_heavy 前台由风驰松手, 不再写 scaling_max,
-                // 所以 FAS 也不进(与 gaming_gov 是否为空无关)。
-                // 天玑 FPSGO 互斥: 开 FPSGO 的 game_heavy 交给厂商帧引擎, 同样不走 Kin FAS(防两个帧控打架)。
+                // 天玑 FPSGO: game_heavy 且开关开时交给厂商帧引擎(仍可 opt-in)。
                 const bool fpsgoOn = tickCfg.gameFpsgo && fgHeavy && inGaming && fpsgoUsable();
-                // 风驰接管只看前台是不是显式 game_heavy。进入后不写频率/governor, 因此跳过 FAS。
-                const bool fengchiTakeover = fgHeavy;
-                const bool fasBlocked = fengchiTakeover || fpsgoOn;
-                if (tickCfg.fasEnable && inGaming && !fasBlocked &&
-                    mx.screenOn != 0 && autoFas_.available()) {
-                    // perapp 第三列的每游戏目标帧率(持 applyMtx 查表, 防热重载撕裂; 0=自动学习)
-                    int fpsOverride = 0;
-                    if (!fgPkg.empty()) {
-                        std::lock_guard<std::recursive_mutex> lk(applyMtx);
-                        fpsOverride = Config::AppProfile::fasTargetForPkg(fgPkg.c_str());
-                    }
-                    if (!fasWasGaming) {
-                        autoFas_.onEnterGaming(caps, (long)nowMs(), fpsOverride);
-                        autoFas_.setFgPid(findGamePid(fgPkg));   // fas-rs v4.4 util_max: 供单线程 CPU 比例采样(进场/换包时设一次)
-                        fasWasGaming = true;
-                        fasPkg = fgPkg;
-                    } else if (!fgPkg.empty() && fasPkg != fgPkg) {
-                        // 会话内换游戏(粘滞移交/驻留期换前台): 重开 FAS 会话 —— 帧史/目标/
-                        // 预热窗(engageMs_)/钳位起点(caps)全按新游戏重来, 不沿用别家状态。
-                        // 经"空包名过渡"(前台瞬时取不到)也能正确触发: fasPkg 只记非空包。
-                        autoFas_.onExitGaming();
-                        autoFas_.onEnterGaming(caps, (long)nowMs(), fpsOverride);
-                        autoFas_.setFgPid(findGamePid(fgPkg));   // fas-rs v4.4 util_max: 供单线程 CPU 比例采样(进场/换包时设一次)
-                        fasPkg = fgPkg;
-                    }
-                    autoFas_.setForegroundPkg(fgPkg.c_str());
-                    AutoFas::Out fo = autoFas_.tick(autoMode_, utils, caps,
-                                                    caps.maxL, caps.maxB, mx.gpuPct, mx.cpuBusy, (long)nowMs(), mx.cpuBusyW);
-                    if (fo.engaged) {
-                        capsToWrite.maxL = fo.maxL; capsToWrite.maxB = fo.maxB;
-                        fasEngaged = true;
-                        policyResolver.cap(fo.maxL, fo.maxB, "fas", "frame_target");
-                    }
-                } else if (fasWasGaming) {
-                    autoFas_.onExitGaming(); fasWasGaming = false;
-                }
+                // P1-A：全部 inGaming HW 放频 + 空 governor 窗口; 不依赖 gaming_gov 非空, 亦不写 gov。
+                const bool fengchiTakeover = inGaming;
 
                 // ── 按 App 类别封顶钳制(只压不抬) ──
                 // 类别已在 FSM 更新前取好(fgCat), 这里只把结果注入 AutoMode 供状态文件/相机判定。
@@ -2067,16 +2024,22 @@ public:
                 // 否则本 tick 可能读到撕裂的结构。复制后即解锁, 钳制用副本。
                 Config::AutoMode::CatPolicy cpol;
                 { std::lock_guard<std::recursive_mutex> lk(applyMtx); cpol = Config::AutoMode::catPolicy(fgCat); }
-                if (tickCfg.appPolicyEnable && !fasEngaged && fgCat != -1) {
+                if (tickCfg.appPolicyEnable && fgCat != -1) {
                     const int hwL = autoFsm_.hwMaxL(), hwB = autoFsm_.hwMaxB();
+                    // 百分比换算后必须钳到本簇硬件最低频: 小核最低频约占最高频 15%, 类别封顶
+                    // 拖到 10% 时 capL 会低于 cpuinfo_min_freq, 内核要么拒写 scaling_max(封顶不生效,
+                    // 仍跑高频)要么自行收紧, 行为不可预期。fsm_policy 的同类换算已有这道地板。
+                    const int floorL = autoFsm_.hwMinL(), floorB = autoFsm_.hwMinB();
                     if (cpol.maxPctL > 0 && cpol.maxPctL < 100 && hwL > 0) {
                         int capL = hwL * cpol.maxPctL / 100;
+                        if (capL < floorL) capL = floorL;
                         policyResolver.cap(capL, 0, "app", "category");
                         if (capsToWrite.maxL > capL) capsToWrite.maxL = capL;
                         if (capsToWrite.minL > capsToWrite.maxL) capsToWrite.minL = capsToWrite.maxL;
                     }
                     if (cpol.maxPctB > 0 && cpol.maxPctB < 100 && hwB > 0) {
                         int capB = hwB * cpol.maxPctB / 100;
+                        if (capB < floorB) capB = floorB;
                         policyResolver.cap(0, capB, "app", "category");
                         if (capsToWrite.maxB > capB) capsToWrite.maxB = capB;
                         if (capsToWrite.minB > capsToWrite.maxB) capsToWrite.minB = capsToWrite.maxB;
@@ -2086,33 +2049,51 @@ public:
                 // 写频率/GPU 必须在 applyMtx 内, 并【重新确认仍在 auto+FSM】 —— 否则本 tick 计算期间
                 // 用户切到手动档(onModeChanged 持锁恢复了基础档), 这里会把刚恢复的 CPU/GPU 覆盖掉,
                 // GPU 还会被守护持续顶住卡在 FSM 值。(修复竞态 C1)
+                bool genSkipWrite = false;
                 {
                     std::lock_guard<std::recursive_mutex> lk(applyMtx);
                     if (!autoActive_.load() ||
-                        configGeneration_.load(std::memory_order_acquire) != tickGeneration) continue;
-                    // 风驰游戏态: 不写 scaling_min/max, 不写 governor, 不叠基础档上限。
-                    // 退出沿先清 handsOff, 再把 auto 的下限放开, 随后的 writeFsmCaps 写回上限和 governor。
+                        configGeneration_.load(std::memory_order_acquire) != tickGeneration) {
+                        // 配置热重载打断本拍写频：先放锁再短睡，避免持 applyMtx 睡死 bootResettle。
+                        logger.Debug("FSM tick 跳过写频: generation 变化或已退出 auto");
+                        genSkipWrite = true;
+                    } else {
+                    // 风驰游戏态只解除频率限制并启动 OIface，governor 全程由 ROM/风驰接管。
+                    // Kin 不做 3 秒兜底强切，也不在退出时恢复 governor，避免与系统争抢。
                     if (fengchiGovResetPending_) {
                         fengchiGovResetPending_ = false;
-                        // 不把相位打回 Idle。前台仍是 game_heavy 时不能先退出再进入。
+                        if (fengchiActive) fengchiActive = false;
                     }
-                    const kin::FengchiEdge fengchiEdge =
-                        syncFengchi(fengchiTakeover, fgPkg.empty() ? "" : labelForLog(fgPkg).c_str());
-                    fengchiActive = kin::fengchiHandsOff.load(std::memory_order_acquire) != 0;
-                    if (fengchiActive) {
-                        // 不调用 applyFengchiHwCaps: 那条路径会写 cpuinfo min/max。
-                        applyCameraHold(false);
-                        applyPowerBoost(-1);
-                        pwrParkBig_ = false;
-                    } else {
-                    if (fengchiEdge.exited) {
-                        restoreAutoMinFloor();
+                    if (fengchiTakeover && !fengchiActive) {
+                        logger.Info("FSM: fengchi enter inGaming=%d fg=%s", inGaming ? 1 : 0,
+                                    fgPkg.empty() ? "-" : fgPkg.c_str());
+                        fengchiActive = true;
+                        ensureOifaceAlive();
+                        applyGamingGov(true);
+                        logger.Info("游戏态 governor 已放权，交给 ROM/风驰接管");
+                    } else if (!fengchiTakeover && fengchiActive) {
+                        fengchiActive = false;
+                        applyGamingGov(false);
                         if (Config::GpuFreq::enable) {
-                            const int mn = Fastatoi(Config::GpuFreq::min_freq.c_str());
-                            Config::GpuFreq::min_mhz.store(mn > 0 ? mn : 0, std::memory_order_relaxed);
+                            Config::GpuFreq::min_mhz.store(0, std::memory_order_relaxed);
+                            lastGpuMax = -1;
                         }
-                        lastGpuMax = -1;
                     }
+                    if (fengchiActive) {
+                        // 状态文件/INFO 必须反映"实际写入的上限": 风驰态写的是硬件极限, 不是 FSM 的 caps。
+                        // 否则 App 显示"大核≤1996MHz"而实际已顶到 4396MHz, 用户以为游戏没拉满。
+                        const int hwL = clusterHwMaxKHz(0), hwB = clusterHwMaxKHz(1);
+                        if (hwL > 0) capsToWrite.maxL = hwL;
+                        if (hwB > 0) capsToWrite.maxB = hwB;
+                        // 风驰接管: 写硬件极限 CPU/GPU 频率，governor 保持空写。
+                        applyFengchiHwCaps();
+                        // FAS/类别钳制/zTT/每状态 GPU 上限全部跳过(硬件极限下帧控与钳制无意义)。
+                        // 风驰游戏态下相机保持不接管(游戏优先, 且游戏时不会同时开相机流)。
+                        applyCameraHold(false);
+                        // 功率 boost 旁路: 风驰内核自主调频, 不介入 UCLAMP(还原各节点原值)。
+                        applyPowerBoost(-1);
+                        pwrParkBig_ = false;   // 风驰接管: 解除功率关核, 让大核重新可用(游戏需要)
+                    } else {
                     // ── 相机保持 caps 软钳(ASB V60): 相机时把 FSM caps 压到够用值, 不冲满 ──
                     // 在 writeFsmCaps 前修改 capsToWrite, 与类别钳制叠加(取更严者)。
                     const AutoFsm::Caps beforeCamera = capsToWrite;
@@ -2127,7 +2108,7 @@ public:
                     const bool thermalTight =
                         (mx.tempC >= 0 && mx.tempC >= tickCfg.fsmSustainedEnter) ||
                         (mx.adpfHr >= 85);
-                    if (tickCfg.fsmJointDvfs && !fasEngaged && inGaming &&
+                    if (tickCfg.fsmJointDvfs && inGaming &&
                         mx.gpuPct >= 90 && thermalTight) {
                         int trimmed = capsToWrite.maxB * 92 / 100;   // 大核上限 -8%
                         int floorB = autoFsm_.hwMinB();
@@ -2210,7 +2191,7 @@ public:
                         // 类别 GPU 封顶(只压不抬)仍在其后叠加, 语义不变。
                         const int userGpu = fpol.gpu;
                         int pct = (userGpu > 0) ? userGpu : AutoFsm::gpuPctForState(autoFsm_.state());
-                        if (tickCfg.appPolicyEnable && !fasEngaged &&
+                        if (tickCfg.appPolicyEnable &&
                             cpol.gpuPct > 0 && cpol.gpuPct < pct) pct = cpol.gpuPct;   // 类别 GPU 封顶(只压不抬)
                         if (gpuHw > 0 && pct > 0) {
                             int gmax = gpuHw * pct / 100;
@@ -2244,44 +2225,41 @@ public:
                     // ── 关核心(可逆)对齐: FAS 接管(游戏帧控)时绝不关核(传 0=game); 否则按前台类别。
                     // game/undefined/未知 或 关核心未开 → desiredOnlineForCat 返回全核 → 自动切回(可逆)。
                     // 关核心开时本函数为在线集合唯一权威; 关核心关时 want 恒全 1, 与 onlineAll 一致。去重避免重复写。
-                    if (!fengchiActive)
-                        reconcileAutoCores(fasEngaged ? 0 : fgCat, inGaming || stickyHolding);
+                    reconcileAutoCores(fgCat, inGaming || stickyHolding);
+                    }   // else !genSkipWrite
+                }   // applyMtx
+                if (genSkipWrite) {
+                    if (waitFsmTick(200)) break;
+                    continue;
                 }
                 // ── G1: auto 档让 SysTune(每档 VM/网络/WiFi) 跟随自学习基础档(移植 ASB V57 smart 跟档)──
                 // 复用本 tick 已算 alpha 解析基础档, 边沿触发: 仅基础档变化才重下发(纯 sysctl, 不进逐 tick 写循环)。
                 followAutoSysTune(autoMode_.decide(mx, alpha));
-                // 日志节拍: 除状态切换外, 前台包名或类别变化也打印(否则 App 切换不改状态时日志看似冻住);
-                // 另加 60s 心跳, 让用户能看出还活着。INFO 保持原有单行简洁。
+                // 日志节拍: Debug 仍在状态/类别/心跳/changed 时打印;
+                // 「前台:」INFO 仅非空包名变化时写一行(含进 auto 后首次有效包名)。
                 {
                     const std::string curFgKey = fgPkg.empty() ? std::string("-") : fgPkg;
-                    const bool fgChanged  = (curFgKey != lastLoggedFgPkg_) || (fgCat != lastLoggedFgCat_);
-                    // 心跳仅亮屏时打: 息屏前台恒为空(不取前台), 60s 刷「前台: -」纯噪声且误导成"息屏还在检测前台"。
-                    // 息屏进入时由 fgChanged 打一行即止, 之后静默到亮屏有真实前台。
+                    const bool pkgChanged = !fgPkg.empty() && fgPkg != lastLoggedFgPkg_;
+                    const bool fgChanged  = (curFgKey != lastDebugFgKey_) || (fgCat != lastLoggedFgCat_);
+                    // 心跳仅亮屏、只服务 Debug: 不再驱动「前台:」INFO。
+                    // 空包名不写「前台: -」, 也不覆盖已记下的有效包名, 避免亮屏回同一包被误判为切换。
                     const bool heartbeat  = (mx.screenOn != 0) && (lastLogMs_ != 0) && (nowMs() - lastLogMs_ >= 60000);
                     if (changed || autoFsm_.state() != lastFsmState || fgChanged || heartbeat) {
-                        // INFO 统一格式(用户指定): 前台变化 / FSM 状态切换 / 60s 心跳, 一律打同一行
-                        // 「前台: xxx 类型=N FSM=状态」, 不再有单独的 FSM= 行。详细诊断仍在 Debug。
+                        // INFO 格式保持: 「前台: xxx 类型=N FSM=状态」。仅 pkgChanged 时写入。
                         // 诊断字段不放在括号里 —— Logger 的 stripParens 会把 (...) 当注释删掉。
-                        const bool stateChanged = (autoFsm_.state() != lastFsmState);
-                        if (fgChanged || heartbeat || stateChanged)
-                            logger.Info("前台: %s 类型=%d FSM=%s", fgPkg.empty() ? "-" : labelForLog(fgPkg).c_str(),
+                        if (pkgChanged)
+                            logger.Info("前台: %s 类型=%d FSM=%s", labelForLog(fgPkg).c_str(),
                                         fgCat, autoFsm_.stateName());
                         logger.Debug("自动FSM: %s alpha=%d 小核≤%dMHz 大核≤%dMHz · CPU=%d%% 加权=%d%% PSI=%d GPU=%d 温=%d 热余量=%d load=%.2f 类=%d 前台=%s",
                                     autoFsm_.stateName(), alpha, capsToWrite.maxL / 1000, capsToWrite.maxB / 1000,
                                     mx.cpuBusy, mx.cpuBusyW, mx.cpuPsi, mx.gpuPct, mx.tempC, mx.adpfHr, mx.load1, fgCat,
                                     fgPkg.empty() ? "-" : fgPkg.c_str());
                         lastFsmState = autoFsm_.state();
-                        lastLoggedFgPkg_ = curFgKey;
+                        if (pkgChanged) lastLoggedFgPkg_ = fgPkg;
+                        lastDebugFgKey_ = curFgKey;
                         lastLoggedFgCat_ = fgCat;
                         lastLogMs_ = nowMs();
                     }
-                }
-                if (fasEngaged && nowMs() - lastFasLogMs_ >= 10000) {
-                    // 10s 一条: FAS 拍率 5Hz, 1Hz 的 Info 一小时仍有三千多行, 把游戏日志淹没。
-                    lastFasLogMs_ = nowMs();
-                    logger.Info("FAS: 目标=%dfps 实测=%.1ffps 小核≤%dMHz 大核≤%dMHz",
-                                autoFas_.targetFps(), autoFas_.lastFpsX10() / 10.0,
-                                capsToWrite.maxL / 1000, capsToWrite.maxB / 1000);
                 }
                 autoMode_.setForegroundApp(observedForeground.c_str());
                 // 游戏态自动免打扰: 进 GAMING 切「仅优先」, 离开立刻还原(engage/release 幂等)。
@@ -2292,18 +2270,37 @@ public:
                 } else {
                     dnd_.release();
                 }
-                // cpu_max_* 写入单位是 MHz(kHz/1000)。非 auto 时 publisher 会丢弃本调用。
+                // ── 监控推流节奏(息屏功耗的关键一项) ──
+                // 亮屏 1s; 息屏仍有音频/下载 5s; 息屏静默 0(完全暂停, 亮屏/App 连上立刻恢复)。
+                // 暂停时 publisher 线程无限 poll, 不产生任何唤醒。
+                {
+                    int pubMs = 1000;
+                    if (mx.screenOn == 0) {
+                        const bool busy = autoMode_.audioPlaying() || autoMode_.networkBusy();
+                        const int clients = kin::gMetricsClients.load(std::memory_order_relaxed);
+                        // 息屏静默且【没有任何客户端连着】才完全暂停;
+                        // 还有客户端(App/悬浮窗挂着)时降到 5s 一帧, 而不是让它永远收不到数据(通篇检测 #8)。
+                        pubMs = (busy || clients > 0) ? 5000 : 0;
+                        kin::gScreenOffSilent.store((!busy && clients == 0) ? 1 : 0, std::memory_order_relaxed);
+                    } else {
+                        kin::gScreenOffSilent.store(0, std::memory_order_relaxed);
+                    }
+                    if (kin::gPublishIntervalMs.exchange(pubMs, std::memory_order_relaxed) != pubMs) {
+                        const int fd = kin::gPublishWakeFd.load(std::memory_order_relaxed);
+                        if (fd >= 0) { eventfd_t one = 1; (void)eventfd_write(fd, one); }
+                        logger.Debug("推流节奏: %d ms(息屏%s)", pubMs, mx.screenOn == 0 ? "是" : "否");
+                    }
+                }
                 autoMode_.writeFsmStatus(mx, alpha, autoFsm_.stateName(),
                                          capsToWrite.maxL / 1000, capsToWrite.maxB / 1000,
-                                         policyResolver.result(), fasEngaged, fengchiActive);
+                                         policyResolver.result(), false, fengchiActive);
                 // 自适应 tick(省唤醒): 息屏 30s; FAS 接管/预热期按 FAS 轮询节奏(200ms 闭环,
                 // measured_fps ~1s 窗口, 5Hz 足够; 预热若 8s 没接管则 warmingUp 放弃快节奏);
                 // 亮屏静态轻载(LIGHT_IDLE)放慢到 4s; 中载及以上 2s。前台一变仍由 wakeFsm 立即叫醒。
                 int ivMs;
-                if (mx.screenOn == 0)                              ivMs = 30000;
-                else if (fasEngaged)                              ivMs = autoFas_.pollIntervalMs();
-                else if (fasWasGaming && autoFas_.warmingUp((long)nowMs()))
-                                                                  ivMs = autoFas_.pollIntervalMs();
+                // 息屏 120s: 用户已确认"息屏可连调频一起放慢"(夜间另有 300s 的 quiet night)。
+                // 亮屏恢复到 2s 由 screenWatchTask 的 10s 看门狗 + wakeFsm 保证。
+                if (mx.screenOn == 0)                              ivMs = 120000;
                 else if (autoFsm_.state() == AutoFsm::LIGHT_IDLE) ivMs = 4000;
                 else                                              ivMs = kFsmTickMs;
                 // ── Quiet Night(ASB V61): 夜间 + 息屏 + 未充电 → 大幅拉长 tick 让设备深睡 ──
@@ -2313,12 +2310,13 @@ public:
                     && autoMode_.inQuietNightWindow()) {
                     ivMs = tickCfg.quietNightTickMs;
                 }
+                kin::gFsmTickMs.store(ivMs, std::memory_order_relaxed);
                 if (waitFsmTick(ivMs)) break;
                 continue;
             }
         }   // autoModeTask 主循环结束
         // 线程退出(守护停止/重启): 游戏态调速器若在切换态, 条件还原, 不把 hm/scx 留给死守护
-        { std::lock_guard<std::recursive_mutex> lk(applyMtx); applyGamingGov(false, "auto线程退出"); applyTopAppUclampMin(0); applyPowerBoost(-1); applyFpsgo(false); applyCameraHold(false); applyDeepIdleBgUclamp(false); pwrParkBig_ = false; }
+        { std::lock_guard<std::recursive_mutex> lk(applyMtx); applyGamingGov(false, "auto线程退出"); applyTopAppUclampMin(0); applyPowerBoost(-1); applyFpsgo(false); applyCameraHold(false); applyDeepIdleBgUclamp(false); pwrParkBig_ = false; dnd_.release(); }
     }
 
     static constexpr int kFsmTickMs = 2000;   // FSM 亮屏 tick 固定 2s(对齐 ASB)
@@ -2393,7 +2391,41 @@ public:
         utils.endWriteBatch();
     }
 
-    // 风驰接管不再写 cpuinfo min/max。进入后 FreqWriter 直接返回; 退出后再由基础档或 FSM caps 写回。
+    // ── 风驰/系统接管游戏态: 主动写硬件极限频率(替代 FSM caps 接管) ──
+    // 触发条件: auto 模式 + FSM + inGaming(P1-A: 凡 gameHint, 含 game_lite/GameList; 由 fengchiTakeover 驱动)。
+    // 行为: 各簇 scaling_min=cpuinfo_min_freq, scaling_max=cpuinfo_max_freq(主动写硬件极限, 非放手);
+    //       GPU min_mhz=硬件最低频, max_mhz=硬件最高频(主动写硬件极限)。
+    // governor 由 ROM/OIface 接管，本函数不碰 governor（传空，与 writeFsmCaps 同款）。
+    // 退出(离开 inGaming): 调用方还原 governor + 让 FSM 重新接管 caps + GPU 交回 FSM 每状态上限。
+    // 返回 true 表示本拍已接管(调用方跳过 writeFsmCaps/FAS/类别钳制/GPU 每状态上限); false 表示未接管。
+    bool applyFengchiHwCaps() {
+        // CPU: 逐簇写 cpuinfo_min ~ cpuinfo_max
+        char bmin[16], bmax[16];
+        for (int i = 0; i < Config::kClusterCount; i++) {
+            int pol = Config::Policy::CpuPolicy[i];
+            if (pol < 0) continue;
+            int hmin = clusterHwMinKHz(i);
+            int hmax = clusterHwMaxKHz(i);
+            if (hmax <= 0) continue;   // 读不到硬件上限的簇跳过(避免误写 0)
+            if (hmin <= 0 || hmin > hmax) hmin = hmax;   // 防倒挂
+            // governor 传空: 风驰调速器由 applyGamingGov 管辖, 不在此重申(否则会盖回风驰)。
+            FastSnprintf(bmin, sizeof(bmin), "%d", hmin);
+            FastSnprintf(bmax, sizeof(bmax), "%d", hmax);
+            FreqWriter(pol, string_t(bmin), string_t(bmax), string_t());
+        }
+        // GPU: 主动写硬件极限(min=硬件最低, max=硬件最高)。改 GpuFreq::min/max_mhz 原子,
+        // 由 GPU 守护线程每秒落实并纠漂(与 FSM 每状态上限同一通道, 切回 FSM 时复用同一原子)。
+        if (Config::GpuFreq::enable) {
+            int gmin = function.gpuHwMinMhz();
+            int gmax = function.gpuHwMaxMhz();
+            if (gmax > 0) {
+                if (gmin <= 0 || gmin > gmax) gmin = gmax;   // 防倒挂
+                Config::GpuFreq::min_mhz.store(gmin, std::memory_order_relaxed);
+                Config::GpuFreq::max_mhz.store(gmax, std::memory_order_relaxed);
+            }
+        }
+        return true;
+    }
 
     // 从 /sdcard/Android/Kin/AI/pkg_label.txt 加载 pkg→App名字 映射(App 写, 供日志显示 App 名字)。
     // 每行 "包名<空白>显示名"(显示名可含空格, 取包名后整段); # 注释; 读不到则清空为空表(退回包名)。
@@ -2437,7 +2469,6 @@ public:
 
     // 统一频率应用入口：有匹配画像则用画像，否则用基础 mode
     void applyWithProfile() {
-        if (kin::fengchiHandsOff.load(std::memory_order_acquire) != 0) return;
         std::lock_guard<std::recursive_mutex> lk(applyMtx);
         int matchIdx = Config::AppProfile::currentMatch.load();
         if (Config::AppProfile::shouldApplyProfile(matchIdx)) {
@@ -2464,7 +2495,6 @@ public:
     }
 
     void online() {
-        if (kin::fengchiHandsOff.load(std::memory_order_acquire) != 0) return;
         // auto(智能档)永不按基础档关核 —— 一律全核在线。这是核心控制的唯一闸口:
         // applyAllConfig()/init()/restoreBaseCoresIfNeeded() 都在 applyCurrentMode(→primeAutoFsm
         // 已 onlineAll)之后又调 online(), 若按 Performances::Online[](残留均衡/省电档=Core7=0)
@@ -2472,6 +2502,7 @@ public:
         if (autoActive_.load()) { onlineAll(); return; }
         char path[256];
         for (int i = 0; i < kCoreCount; i++) {
+            if (i == 0) continue;  // cpu0 同 auto 路径的 want[0]=1: 任何配置都不得把它关掉(通篇检测 #2)
             if (Performances::Online[i] == -1) continue; // -1 = 跳过，不误关核心
             FastSnprintf(path, sizeof(path), onlinePath, i);
             utils.WriteInt(path, Performances::Online[i]);
@@ -2593,11 +2624,68 @@ public:
         }
     }
 
+    // ── governor 调速参数的"原值快照" ──
+    // auto(智能档)不写 config 的 up_rate_limit_us 等参数, 但【切换前写过的值会留在节点上】——
+    // governor 没变(walt/walt), 那些参数继续生效, FSM 的升降频节奏被上一档的静态配置按住。
+    // 旧实现只在 auto 下 return, 从不还原本档写入的参数。这里记录首次写入前的原值,
+    // auto/退出时条件还原(当前值仍是我们写的才写回, 外部改过就不覆盖 —— 与 OwnedNode 同语义)。
+    struct SchedParamSnap {
+        std::string path;
+        string_t orig;
+        string_t applied;
+        bool recorded = false;
+    };
+    std::deque<SchedParamSnap> schedSnaps_;   // deque: emplace_back 不影响已有元素的引用
+    bool schedHeld_ = false;                  // 是否还有待还原的参数(无则 restoreSchedParams 直接返回)
+
+    SchedParamSnap& schedSnapFor(const char* path) {
+        for (auto& s : schedSnaps_)
+            if (s.path == path) return s;
+        // 上界保护: 路径含 governor 名, 频繁切 governor 会缓慢累积(每项 ~300B)。
+        constexpr size_t kMaxSnaps = Config::kClusterCount * Config::kMaxSchedParams * 4;
+        if (schedSnaps_.size() >= kMaxSnaps) {
+            // 只丢没有待还原价值的条目; recorded 的原值必须保留, 否则那些 governor 参数
+            // 永远不会被还原(auto 下一直残留静态 tunable)。
+            for (auto it = schedSnaps_.begin(); it != schedSnaps_.end(); ) {
+                if (!it->recorded) it = schedSnaps_.erase(it);
+                else ++it;
+            }
+            if (schedSnaps_.size() >= kMaxSnaps) schedSnaps_.clear();
+        }
+        schedSnaps_.emplace_back();
+        schedSnaps_.back().path = path;
+        return schedSnaps_.back();
+    }
+
+    void restoreSchedParams() {
+        if (!schedHeld_) return;
+        bool anyHeld = false;
+        for (auto& s : schedSnaps_) {
+            if (!s.recorded) continue;
+            anyHeld = true;
+            const string_t cur = readSmallFile(s.path.c_str());
+            if (cur.empty()) {
+                // 节点没了 / governor 已切走: 清掉快照, 避免以后同名节点回来时用很旧的原值覆盖它
+                s.recorded = false; s.applied.clear(); s.orig.clear();
+                continue;
+            }
+            if (!s.applied.empty() && cur != s.applied) {     // 外部改过 → 放弃所有权, 不覆盖
+                s.recorded = false; s.applied.clear(); s.orig.clear();
+                continue;
+            }
+            // 写失败(只读窗口/EINVAL)时保留快照, 下次巡检再试; 之前是直接清掉 → 原值永久丢失。
+            if (!utils.FileWriteIfChangedBlocking(s.path.c_str(), s.orig)) continue;
+            logger.Debug("调速参数还原: %s = %s", s.path.c_str(), s.orig.c_str());
+            s.recorded = false; s.applied.clear(); s.orig.clear();
+        }
+        schedHeld_ = anyHeld;
+    }
+
     void SchedParam() {
-        if (kin::fengchiHandsOff.load(std::memory_order_acquire) != 0) return;
         // auto(智能档): 不写 config 的 governor 调速参数(up_rate_limit_us 等),让 governor 跑内核默认、
         // 完全由 FSM/智能定频,而非按 config 静态配置。 (用户要求: auto 下不读 config 参数)
-        if (autoActive_.load()) return;
+        // 同时把之前手动档写过的参数条件还原 —— 否则它们会一直留在节点上限制 FSM 的调频节奏。
+        if (autoActive_.load()) { restoreSchedParams(); return; }
         char path[256];
         for (int i = 0; i < kClusterCount; i++) {
             if (Policy::CpuPolicy[i] == -1) continue;
@@ -2605,8 +2693,20 @@ public:
             for (int j = 0; j < kMaxSchedParams; j++) {
                 if (conf.schedParam[i].Name[j].empty()) continue;
                 FastSnprintf(path, sizeof(path), SchedParamPath, Policy::CpuPolicy[i], Performances::CpuGovernor[i].c_str(), conf.schedParam[i].Name[j].c_str());
+                SchedParamSnap& snap = schedSnapFor(path);
+                if (!snap.recorded) {
+                    const string_t cur = readSmallFile(path);
+                    if (!cur.empty()) { snap.orig = cur; snap.recorded = true; }
+                    else continue;   // 读不到原值就不接管(还原时无从写回)
+                }
                 // 阻塞写：governor 类节点用 O_NONBLOCK 会 EAGAIN 静默失败(同 scaling_governor)
-                utils.FileWriteIfChangedBlocking(path, conf.schedParam[i].Value[j]);
+                if (utils.FileWriteIfChangedBlocking(path, conf.schedParam[i].Value[j])) {
+                    // 记【回读值】而不是请求值: 内核常把 hispeed_freq 落到频点、target_loads 重排,
+                    // 记住请求值会让"当前值 == 我们写的"永远不成立 → 还原时误判"外部改过"而放弃。
+                    const string_t back = readSmallFile(path);
+                    snap.applied = back.empty() ? conf.schedParam[i].Value[j] : back;
+                    schedHeld_ = true;
+                }
                 logger.Debug("CPU簇: %d 调速器参数: %s 值: %s", Policy::CpuPolicy[i], conf.schedParam[i].Name[j].c_str(), conf.schedParam[i].Value[j].c_str());
             }
         }
@@ -2625,17 +2725,28 @@ public:
         applyTouchBoost();                        // 触控加速(内核 input boost)按 config 开/关
 
         if (!Config::AppProfile::enable) return;
+        // auto(FSM 独占)下绝不套画像: 切到 auto 的那一刻 heldPkg 往往还留着上一个游戏,
+        // 若继续走下面的保活分支, applyWithProfile 会把画像的 scaling_min / governor 写回去,
+        // 正好盖掉 primeAutoFsm 刚放开的下限 —— FSM 只能改上限, 下限被顶高后整档都降不下来。
+        // 同时清掉 currentMatch, 防止后续 applyWithProfile 走到残留画像。
+        if (autoActive_.load()) {
+            heldPkg.clear();
+            heldMissStreak_ = 0;
+            Config::AppProfile::currentMatch.store(-1);
+            blacklistReleased = false;
+            return;
+        }
         // 保活中且游戏进程仍在 → 重应用游戏画像(用新配置), 不因重载切到当前前台:
         // 防 Scene/编辑配置触发的重载在开着小窗时把游戏档丢掉。否则清保活按当前前台重评。
         if (!heldPkg.empty() && utils.isPackageRunning(heldPkg.c_str())) {
-            int m = Config::AppProfile::findMatchingModel(heldPkg.c_str(), false);
-            const bool heldHeavy = m >= 0 &&
-                strcmp(Config::AppProfile::Models[m].modelName.c_str(), "game_heavy") == 0;
-            // game_heavy 跟前台走, 不因进程还在就继续保活。落到下面的前台重评。
-            if (m >= 0 && !heldHeavy) {
+            int m = Config::AppProfile::findMatchingModel(heldPkg.c_str());
+            if (m >= 0) {
                 Config::AppProfile::currentMatch.store(m);
                 applyWithProfile();
-                applyGamingGov(false, "配置重载(保活中重应用画像)");
+                // config 重载后 applyWithProfile 用画像 governor(sugov_ext) 覆盖了 scx,
+                // 必须重切游戏态调速器, 否则游戏在前台但跑在 sugov_ext 下
+                applyGamingGov(strcmp(Config::AppProfile::Models[m].modelName.c_str(),
+                                      "game_heavy") == 0, "配置重载(保活中重应用画像)");
                 return;
             }
         }
@@ -2648,6 +2759,7 @@ public:
     void onPerappChanged() {
         // 持 applyMtx 改写全局画像表，与 applyAppProfile/applyBaseMode 的并发读互斥
         std::lock_guard<std::recursive_mutex> lk(applyMtx);
+        modeMtimeChkMs_ = 0;   // 裁决结果缓存作废: perapp 刚变, 2s 内的旧结论不能再用
         conf.loadPerApp();
         logger.Info("perapp_powermode.txt 已重载 (%d 条映射), 重算当前前台画像",
                     Config::AppProfile::perAppCount);
@@ -2676,6 +2788,40 @@ public:
         return std::hash<std::string>{}(data);
     }
 
+    // mode.txt 与 perapp_powermode.txt 谁"最后被写" —— 两者都能表达全局档:
+    //   mode.txt       : README 允许直接编辑, 也是 App 切档(含通知栏/快切/自动调度)写的
+    //   perapp "*" 行  : App 画像页的"全局默认", 会被 App 切档时一并重写
+    // 不一致时的典型症状: 手改 mode.txt=performance 却没反应, 因为旧的 "*" 还是 balance,
+    // 守护按 "*" 把档位盖回去了。按最后修改时间裁决 = "最后一次用户意图生效"。
+    // 结果缓存 2s(前台变化最多每秒一次, stat 两个小文件很便宜, 但不值得每拍做)。
+    bool modeFileOutranksPerAppGlobal() {
+        const long long now = nowMs();
+        if (modeMtimeChkMs_ != 0 && now - modeMtimeChkMs_ < 2000) return modeFileNewer_;
+        modeMtimeChkMs_ = now;
+        struct stat sm{}, sp{};
+        bool okMode = (stat(configPath, &sm) == 0);
+        if (!okMode) okMode = (stat(storageConfigPath, &sm) == 0);
+        bool okPer = (stat("/sdcard/Android/Kin/AI/perapp_powermode.txt", &sp) == 0);
+        if (!okPer) okPer = (stat("/storage/emulated/0/Android/Kin/AI/perapp_powermode.txt", &sp) == 0);
+        if (!okPer) okPer = (stat("/sdcard/Android/Kin/perapp_powermode.txt", &sp) == 0);
+        // 只有一边存在 → 存在的那边说话; 两边都没有 → 不算覆盖(保持既有语义)。
+        // 用纳秒级 mtime 比较: 秒级精度下"同一秒内先写 perapp 再写 mode.txt"会被判成相等,
+        // 只能靠 >= 让 mode.txt 兜底; 有 ns 时能真正区分先后(App 切档就是先 perapp 后 mode.txt)。
+        auto newer = [](const struct stat& a, const struct stat& b) {
+            if (a.st_mtim.tv_sec != b.st_mtim.tv_sec)
+                return a.st_mtim.tv_sec > b.st_mtim.tv_sec;
+            return a.st_mtim.tv_nsec >= b.st_mtim.tv_nsec;   // 完全相等 → 听 mode.txt(安全方向)
+        };
+        modeFileNewer_ = okMode && (!okPer || newer(sm, sp));
+        logger.Debug("全局档裁决: mode.txt(%s) vs perapp *(%s) → %s",
+                     okMode ? "有" : "无", okPer ? "有" : "无",
+                     modeFileNewer_ ? "听 mode.txt" : "听 perapp *");
+        return modeFileNewer_;
+    }
+
+    long long modeMtimeChkMs_ = 0;
+    bool      modeFileNewer_ = true;
+
     void onModeChanged(size_t& lastHash) {
         size_t h = fileContentHash(configPath);
         if (h == 0) h = fileContentHash(storageConfigPath);
@@ -2685,6 +2831,7 @@ public:
         }
         // readConfig 改写 Performances/AppProfile 等全局 string，必须与画像应用互斥
         std::lock_guard<std::recursive_mutex> lk(applyMtx);
+        modeMtimeChkMs_ = 0;   // mode.txt 刚变, 裁决缓存作废
         if (conf.readConfig()) {
             applyAllConfig();
             Config::GameList::loadUserList();   // 用户可能刚改了 gamelist.txt
@@ -2759,13 +2906,21 @@ public:
                     { stopEventFd_, POLLIN, 0 },
                 };
                 nfds_t nfds = (stopEventFd_ >= 0) ? 2 : 1;
-                int pr = poll(pfds, nfds, (stopEventFd_ >= 0) ? -1 : 1000);
+                // 30s 兜底超时: /sdcard 是 FUSE, inotify 在个别 ROM 上会丢事件(切档后 mode.txt
+                // 明明变了却没收到 IN_MOVED_TO) —— 表现为"点了切档没反应, 重启守护才好"。
+                // 超时后主动按哈希复核一遍, 没变的话 on*Changed 会立刻返回, 开销只有几次 open/read。
+                int pr = poll(pfds, nfds, 30000);
                 if (pr < 0) {
                     if (errno == EINTR) continue;
                     alive = false;
                     break;
                 }
-                if (pr == 0) continue;  // 无 eventfd 时的兜底超时，回头查停止标志
+                if (pr == 0) {
+                    if (shouldExit_.load()) break;
+                    onModeChanged(lastModeHash);
+                    onJsonChanged(lastJsonHash);
+                    continue;
+                }
                 if (nfds == 2 && (pfds[1].revents & POLLIN)) break;  // 停止请求
                 if (!(pfds[0].revents & POLLIN)) {
                     if (pfds[0].revents) alive = false;  // 错误/挂起，重建 inotify
@@ -2857,7 +3012,6 @@ public:
     // 对抗 ROM/perf HAL 运行时改写。返回是否检测到漂移并已写回。
     bool enforceState() {
         std::lock_guard<std::recursive_mutex> lk(applyMtx);
-        if (kin::fengchiHandsOff.load(std::memory_order_acquire) != 0) return false;
         // auto+FSM 接管中且无 App 画像: FSM 每 2s 自重写频率界, 此处不再纠偏(否则会写静态基础档与 FSM 打架)。
         if (autoActive_.load() &&
             Config::AppProfile::currentMatch.load() < 0) {
@@ -2900,7 +3054,6 @@ public:
     // 仅作用于 isGame 且该簇配置 governor 为空; 显式配置的簇不动。返回是否写入。
     bool propagateGameGovernor() {
         std::lock_guard<std::recursive_mutex> lk(applyMtx);
-        if (kin::fengchiHandsOff.load(std::memory_order_acquire) != 0) return false;
         if (gamingGovActive_) return false;   // ROM/OIface 放权窗口内 Kin 绝不写 scaling_governor
         int cur = Config::AppProfile::currentMatch.load();
         if (cur < 0 || cur >= Config::AppProfile::modelCount) return false;
@@ -3009,7 +3162,7 @@ public:
             return Config::AppProfile::isBlacklisted(pkg.c_str());
         };
         // ── App 无障碍推送 = 绝对最高优先级 ──
-        // 只要推送新鲜(未超 TTL; App 心跳每 ~10s 重推保鲜)就【无条件信任】, 绝不用 top-app/cpuset
+        // 只要推送新鲜(未超 TTL; App 心跳每 ~2s 重推保鲜)就【无条件信任】, 绝不用 top-app/cpuset
         // 去二次校验。原因: 开小窗/自由窗口时 top-app cpuset 会切成小窗应用的包名, 拿它核对会把
         // 正确的主应用推送误判成"陈旧"丢掉 —— 正是本次要修的 bug。App 侧已按窗口面积选出主应用
         // (过滤小窗/输入法), 推送的就是当前主应用, 守护只管用。任何本地检测(cpuset/mFocusedApp/
@@ -3026,14 +3179,64 @@ public:
             }
         }
         if (havePush) {
-            if (blacklisted(pushed)) pushed.clear();
+            // P0 v1.1 方向1: 新鲜推送 ∈ blacklist 时【不要】立刻 idle return 空。
+            // 无障碍在游戏全屏时仍可能把 topapp 写成 launcher；按序试 focus/cpuset，
+            // 若结果非黑名单且像游戏则采用(foreground_source=focus_over_blacklist_push)。
+            // 焦点/cpuset 仍是黑名单或空 → 保持 idle(真桌面)。不写 hmbird/scx、不开 FAS。
+            // 方向2 粘滞: 既有 sticky(进程存活保游戏态)已够——本函数一旦识别成功即由上层 sticky 接住。
+            if (blacklisted(pushed)) {
+                auto looksLikeGame = [this](const std::string& pkg) -> bool {
+                    if (pkg.empty() || pkg == "null") return false;
+                    std::lock_guard<std::recursive_mutex> lock(applyMtx);
+                    int gm = Config::AppProfile::findMatchingModel(pkg.c_str(), false);
+                    if (gm >= 0) {
+                        if (Config::AppProfile::Models[gm].isGame) return true;
+                        // modelName 含 game_ 亦认(与 isGame 画像对齐的兜底字符串)
+                        const char* mn = Config::AppProfile::Models[gm].modelName.c_str();
+                        if (mn && strncmp(mn, "game_", 5) == 0) return true;
+                    }
+                    if (Config::AutoMode::gamelist_enable &&
+                        Config::GameList::contains(pkg.c_str())) return true;
+                    return false;
+                };
+                // 回退探测: 先 cheap cpuset(getTopAppFast), 再 focus(已 grep -m, ~1s 限频)。
+                // 规格写 focus→fast；实现改为 fast→focus，避免 dumpsys 偶发慢读拖死 FSM。
+                std::string cand;
+                {
+                    std::string fast = utils.getTopAppFast();
+                    if (!fast.empty() && fast != "null" &&
+                        !blacklisted(fast) && looksLikeGame(fast)) {
+                        cand = fast;
+                    }
+                }
+                if (cand.empty()) {
+                    std::string lg;
+                    { std::lock_guard<std::mutex> lk(fgMtx_); lg = lastGoodFgPkg_; }
+                    if (!lg.empty() && !blacklisted(lg) && looksLikeGame(lg) &&
+                        lastGoodFgPresence_.alive(lg, 2000, [this](const std::string& pkg) {
+                            return utils.isPackageRunning(pkg.c_str());
+                        })) {
+                        cand = lg;
+                    }
+                }
+                // v1.1b: 禁止在 FSM/前台热路径调用 getFocusedAppWindow(dumpsys)。
+                // 游戏全屏时 dumpsys binder 进 D 态后 timeout 也无法回收，pclose 永堵。
+                // 仅 cpuset + last_good_alive；焦点改由 App 无障碍推送权威提供。
+                if (!cand.empty()) {
+                    std::lock_guard<std::mutex> lk(fgMtx_); lastGoodFgPkg_ = cand;
+                    setSource("focus_over_blacklist_push");
+                    return cand;
+                }
+                setSource("accessibility_blacklist");
+                return std::string();   // 真桌面/仍黑名单 → idle
+            }
             if (!pushed.empty()) {
                 std::lock_guard<std::mutex> lk(fgMtx_); lastGoodFgPkg_ = pushed;
                 setSource("accessibility");
             } else {
                 setSource("accessibility_blacklist");
             }
-            return pushed;   // 可能为空(桌面/黑名单主应用) → 调用方按 类=-1/idle 处理
+            return pushed;   // 非黑名单推送 → 绝对信任
         }
         // ── 以下均为【无新鲜推送】的兜底(无障碍未开/被杀) ──
         // auto/FSM: 前台仅用于 gameHint/类别, 用 cpuset 直读(/dev/cpuset/top-app +
@@ -3045,28 +3248,14 @@ public:
             const bool bad = fast.empty() || fast == "null" ||
                              blacklisted(fast);
             if (bad) {
-                // 焦点兜底(fas-rs 同款 mFocusedApp, AOSP 标准, 跨 ROM): 推送缺席(无障碍被杀/
-                // 未开)且 cpuset 也给不出答案时, 问窗口管理器"焦点是谁"。≥5s 硬限频,
-                // 无障碍正常工作时这里永远不会走到 —— 不增加日常开销。
-                const long long fnow = nowMs();
-                long long lastP = lastFocusProbeMs_.load(std::memory_order_relaxed);
-                if (fnow - lastP >= 5000 &&
-                    lastFocusProbeMs_.compare_exchange_strong(lastP, fnow, std::memory_order_relaxed)) {
-                    std::string focus = utils.getFocusedAppWindow();
-                    if (!focus.empty() && focus != "null" &&
-                        !blacklisted(focus)) {
-                        std::lock_guard<std::mutex> lk(fgMtx_);
-                        lastGoodFgPkg_ = focus;
-                        setSource("window_focus");
-                        return focus;
-                    }
-                }
+                // v1.1b: 无新鲜推送且 cpuset 黑名单/空时，优先 last_good_alive（进程仍在），
+                // 再才 focus；focus 侧已 timeout 1s，失败不得永久挡 FSM。
                 std::string cand;
                 { std::lock_guard<std::mutex> lk(fgMtx_); cand = lastGoodFgPkg_; }
-                // /proc 全表扫描限频；焦点兜底的失败路径不能每个 FSM tick 重扫。
                 if (lastGoodFgPresence_.alive(cand, 2000, [this](const std::string& pkg) {
                     return utils.isPackageRunning(pkg.c_str());
                 })) { setSource("last_good_alive"); return cand; }
+                // v1.1b: auto 热路径不再 dumpsys window；无 last_good 则退回 cpuset(可黑名单)。
                 setSource(fast.empty() ? "unknown" : "top_app_cpuset");
                 return fast;   // 无可用回退 → 照旧(后续按 -1/黑名单处理)
             }
@@ -3093,6 +3282,32 @@ public:
         return utils.getTopAppCached(fresh ? 1500 : 2500);
     }
 
+
+    // 启动 seed: 主动读已有 topapp.txt 写入 pushedTopApp_/lastPushMs_。
+    // 仅靠 inotify CLOSE_WRITE 时，启动瞬间文件已在且无新写 → havePush=false，
+    // 首 tick 走 cpuset/focus；游戏前台 dumpsys 卡死会永久阻塞 autoModeTask。
+    // 复用 onTopAppChanged 的校验与锁序；不 wakeFsm（调用点已在 auto 主循环前/内）。
+    // 读盘刷新 pushedTopApp_/lastPushMs_。启动 seed 与每 tick 保鲜共用。
+    // 无障碍心跳若停，仍可凭文件内容保持 havePush，避免 6s TTL 过期后掉进 dumpsys 兜底。
+    bool refreshTopAppPushFromDisk(bool logSeed) {
+        char buf[256];
+        bool ok = readNodeTrim(topAppPath, buf, sizeof(buf));
+        if (!ok || !buf[0])
+            ok = readNodeTrim(storageTopAppPath, buf, sizeof(buf));
+        if (!ok || !buf[0]) return false;
+        if (!kin::validPackageName(buf)) return false;
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lk(pushMtx_);
+            lastPushMs_.store(nowMs());
+            changed = (pushedTopApp_ != buf);
+            if (changed) pushedTopApp_ = buf;
+        }
+        if (logSeed) logger.Info("topapp seed: %s (启动/主循环前)", buf);
+        return true;
+    }
+    void seedTopAppPush() { refreshTopAppPushFromDisk(true); }
+
     // App 推送 topapp.txt 变更: 记录包名+时刻, 立即重评前台(走 getForegroundPkg 会用到推送值)
     void onTopAppChanged() {
         char buf[256];
@@ -3105,13 +3320,13 @@ public:
             changed = (pushedTopApp_ != buf);
             if (changed) pushedTopApp_ = buf;
         }
-        // 心跳同值重推: 只保鲜不唤醒 —— 否则亮屏空闲期每 10s 击穿一次 LIGHT_IDLE 慢拍(白耗电)。
+        // 心跳同值重推: 只保鲜不唤醒 —— 否则亮屏空闲期每 2s 击穿一次 LIGHT_IDLE 慢拍(白耗电)。
         if (!changed) return;
         // 智能/FSM 独占模式: 前台变化 → 立即唤醒 FSM tick 重采样(秒进/出游戏态, 不等 2s)。
         // evalForegroundOnce 在 auto 下本就 early-return, 改走唤醒更直接。
         if (autoActive_.load()) {
             // 息屏: 前台与调度无关(FSM 息屏恒 DEEP_IDLE), 推送值已存好, 但【不叫醒】FSM —— 省息屏唤醒。
-            // (即便 App 端漏关息屏心跳推送, daemon 这层也不会被每 10s 的重推拖醒。)
+            // (即便 App 端漏关息屏心跳推送, daemon 这层也不会被每 2s 的重推拖醒。)
             // 亮屏后下一次推送(此时 screenState()!=0)即叫醒 FSM, 不影响解锁响应。
             if (autoMode_.screenState() == 0) return;
             wakeFsm();
@@ -3143,45 +3358,22 @@ public:
         // launcher/systemui 等低负载自然给低频), 仅清掉残留保活后直接返回, 杜绝与 FSM 抢写。
         // gameHint 由 autoModeTask 自行采样前台判定, 不依赖此处。
         if (autoActive_.load()) {
+            // FSM 独占: 清掉保活与"当前生效画像"指针 —— 否则切回手动档时 applyWithProfile
+            // 会先按残留的 currentMatch 套一次旧画像(典型症状: 关闭智能后仍停在游戏档)。
             heldPkg.clear();
+            heldMissStreak_ = 0;
+            Config::AppProfile::currentMatch.store(-1);
+            blacklistReleased = false;   // 否则退 auto 后黑名单前台不再触发"释放接管"
             return;
         }
         if (!heldPkg.empty()) {
-            // 风驰跟前台走。进程还在也不能把档位留在游戏上, 否则回桌面要等进程退出才还原。
-            if (explicitGameHeavy(heldPkg.c_str(), nullptr)) {
-                bool drop = false;
-                if (!fresh) {
-                    drop = !utils.isPackageRunning(heldPkg.c_str());
-                    if (!drop) {
-                        refreshUnchangedForeground(heldPkg);
-                        return;
-                    }
-                } else {
-                    std::string cur = getForegroundPkg(true);
-                    if (cur.empty() || cur == "null" || cur == heldPkg) {
-                        refreshUnchangedForeground(heldPkg);
-                        return;
-                    }
-                    drop = true;
-                }
-                if (drop) {
-                    heldPkg.clear();
-                    heldMissStreak_ = 0;
-                    lastTopApp.clear();
-                }
-            } else if (utils.isPackageRunning(heldPkg.c_str())) {
+            if (utils.isPackageRunning(heldPkg.c_str())) {
                 heldMissStreak_ = 0;  // 进程在 → 清空连续未命中计数
-                if (!fresh) {         // 空闲复查: 进程在就维持, 不取前台, 只刷新状态帧
-                    refreshUnchangedForeground(heldPkg);
-                    return;
-                }
+                if (!fresh) return;   // 空闲复查: 进程在就维持, 不取前台
                 std::string cur = getForegroundPkg(true);
-                if (cur.empty() || cur == "null" || cur == heldPkg) {
-                    refreshUnchangedForeground(heldPkg);
-                    return;   // 还在游戏/取不到 → 维持
-                }
+                if (cur.empty() || cur == "null" || cur == heldPkg) return;   // 还在游戏/取不到 → 维持
                 int m = Config::AppProfile::isBlacklisted(cur.c_str())
-                          ? -1 : Config::AppProfile::findMatchingModel(cur.c_str(), false);
+                          ? -1 : Config::AppProfile::findMatchingModel(cur.c_str());
                 // 切到普通 App / 黑名单(launcher/systemui/本App)但游戏仍在 → 维持游戏档, 不掉
                 if (m < 0 || !(Config::AppProfile::Models[m].isGame ||
                                Config::AppProfile::Models[m].keepAlive)) return;
@@ -3198,7 +3390,6 @@ public:
                 if (++heldMissStreak_ < kHeldMissMax) {
                     logger.Debug("保活: %s 进程查不到(%d/%d), 暂不解除(疑似 /proc 瞬断)",
                                  labelForLog(heldPkg).c_str(), heldMissStreak_, kHeldMissMax);
-                    refreshUnchangedForeground(heldPkg);
                     return;
                 }
                 heldMissStreak_ = 0;
@@ -3206,82 +3397,62 @@ public:
                 heldPkg.clear();
                 Config::AppProfile::currentMatch.store(-1);
                 lastTopApp.clear();
-                syncFengchi(false, "保活解除");   // 先放开 FreqWriter, 下面的基础档才能写进去
-                applyWithProfile();
+                applyWithProfile();   // 立即落基础, 防去重跳过致高频残留
+                applyGamingGov(false, "保活解除/游戏进程退出");   // 游戏退出: 风驰调速器条件还原(下方取不到新前台时也不悬空)
             }
         }
 
         std::string pkg = getForegroundPkg(fresh);
-        if (pkg.empty() || pkg == "null") {
-            publishManualForeground("", -1, false);
-            return;
-        }
+        if (pkg.empty() || pkg == "null") return;
 
-        // 包名未变: 每个评估拍都重采样状态帧, 但不进风驰、不重下画像。
-        if (pkg == lastTopApp) {
-            refreshUnchangedForeground(pkg);
-            return;
-        }
+        if (pkg == lastTopApp) return;
         lastTopApp = pkg;
 
         // 黑名单前台(launcher/systemui/输入法等)或无匹配画像 → matched=-1
         const auto decision = Config::AppProfile::decideForeground(pkg.c_str(), autoActive_.load());
-        int explicitIdx = -1;
-        const bool gameHeavy = !decision.release && explicitGameHeavy(pkg.c_str(), &explicitIdx);
+        const int matched = decision.matched;
 
         // [真黑名单·方案A] 黑名单 App 前台 → 彻底松手交还系统(解锁频率+默认调速器+全核),不套任何档位。
-        // 从风驰退出落到桌面时例外: 要恢复基础档, 不能写 0..INT_MAX。
+        // 普通无匹配 App(非黑名单)仍走下方"跟随全局"。
         // 智能模式无视黑名单: FSM 全程接管(launcher/systemui 等低负载自然给低频), 不释放, 否则与 FSM 抢。
         if (decision.release) {
-            const kin::FengchiEdge edge = syncFengchi(false, labelForLog(pkg).c_str());
-            if (edge.exited) {
-                int baseIdx = -1;
-                if (!Config::AppProfile::perAppGlobal.empty())
-                    baseIdx = Config::AppProfile::findModelByName(Config::AppProfile::perAppGlobal.c_str());
-                Config::AppProfile::currentMatch.store(baseIdx);
-                applyWithProfile();
-                blacklistReleased = true;
-            } else if (!blacklistReleased) {
+            if (!blacklistReleased) {
                 blacklistReleased = true;
                 Config::AppProfile::currentMatch.store(-1);
                 logger.Info("前台: %s → 释放接管(黑名单, 交还系统默认)", labelForLog(pkg).c_str());
+                applyGamingGov(false, "黑名单前台/释放接管");   // 交还系统前先条件还原风驰调速器(releaseControl 会写默认 governor)
                 releaseControl();
             }
-            publishManualForeground(pkg, -1, false);
             return;
         }
         blacklistReleased = false;
 
-        const kin::FengchiEdge edge = syncFengchi(gameHeavy, labelForLog(pkg).c_str());
-        if (gameHeavy) {
-            heldPkg.clear();
-            heldMissStreak_ = 0;
-            logger.Info("前台: %s → 画像档[game_heavy] (游戏)", labelForLog(pkg).c_str());
-            Config::AppProfile::currentMatch.store(explicitIdx);
-            publishManualForeground(pkg, explicitIdx, true);
-            return;
-        }
-
         // 建立保活须在去重之外: 重载清掉 heldPkg 后 match 可能不变(被去重跳过), 仍要恢复持有。
-        // 只保活显式画像。game_heavy 已在上面返回, 不进保活。
-        if (explicitIdx >= 0) {
-            const auto& mdl = Config::AppProfile::Models[explicitIdx];
+        // 两种检测模式都建立(匹配到游戏/保活画像即持有); auto 下 matched 已为 -1, 不会建立。
+        if (matched >= 0) {
+            const auto& mdl = Config::AppProfile::Models[matched];
             if (mdl.isGame || mdl.keepAlive) {
                 if (heldPkg != pkg) heldMissStreak_ = 0;   // 换保活目标: 清掉上一个包的未命中计数
                 heldPkg = pkg;
             }
         }
 
-        // 无匹配/黑名单 → 跟随全局:优先用 perapp "*" 行(全局默认),没有再回落基础档。
-        // 不再强制省电;若用户想让无匹配/黑名单应用省电,设 perapp 全局行 "* powersave" 即可。
-        const int newMatch = decision.selected;
+        // 无匹配/黑名单 → 跟随全局:perapp "*" 行(全局默认)与 mode.txt 都能表达它,
+        // 不一致时按「谁最后写入」裁决(见 modeFileOutranksPerAppGlobal 的注释):
+        // 用户刚手改/用脚本改过 mode.txt 就听 mode.txt(走基础档), 否则沿用 "*"。
+        int newMatch = decision.selected;
+        if (matched < 0 && newMatch >= 0) {
+            // 先比内容: `*` 行与 mode.txt 指向同一个档时根本没有歧义, 不该被 mtime 影响
+            // (perapp 里改任何一条别的应用绑定都会刷新整文件 mtime)。
+            const int modeIdx = Config::AppProfile::findModelByName(conf.mode.c_str());
+            if (modeIdx != newMatch && modeFileOutranksPerAppGlobal()) newMatch = -1;
+        }
 
         // 日志: 前台每变一次都打一行"应用 → 当前生效的档"(画像/全局/基础都打一次), 让用户看清切到哪个模式;
         // 到这里 pkg 必已变化(上方 pkg==lastTopApp 已早退)。实际写 sysfs 仍按去重(档没变不重复下发)。
-        // 风驰游戏已在上面返回, 不会走到“基础档”。
         int oldMatch = Config::AppProfile::currentMatch.load();
-        if (explicitIdx >= 0) {
-            const auto& mdl = Config::AppProfile::Models[explicitIdx];
+        if (matched >= 0) {
+            const auto& mdl = Config::AppProfile::Models[matched];
             logger.Info("前台: %s → 画像档[%s]%s", labelForLog(pkg).c_str(), mdl.modelName.c_str(),
                         mdl.isGame ? (pushMode ? " (游戏)" : " (游戏, 保活至退出)") : "");
         } else if (newMatch >= 0) {
@@ -3290,11 +3461,17 @@ public:
         } else {
             logger.Info("前台: %s → 基础档[%s]", labelForLog(pkg).c_str(), conf.mode.c_str());
         }
-        if (newMatch != oldMatch || edge.restoreBase) {
+        if (newMatch != oldMatch) {
             Config::AppProfile::currentMatch.store(newMatch);
             applyWithProfile();
         }
-        publishManualForeground(pkg, explicitIdx, false);
+        // ── 风驰 governor 放权: 画像模式命中 game_heavy 时拉起 OIface + 空 gov 窗口，
+        // 不指定/还原 scaling_governor，由 ROM/风驰选择；其它前台恢复 Kin 的普通 governor 管理。
+        // P0: 不依赖 gaming_gov 非空(该键默认空且强制不写 gov)。 ──
+        const bool romFengchi = matched >= 0 &&
+            strcmp(Config::AppProfile::Models[matched].modelName.c_str(), "game_heavy") == 0;
+        if (romFengchi) ensureOifaceAlive();
+        applyGamingGov(romFengchi);
     }
 
     void appProfileTask() {
@@ -3432,7 +3609,6 @@ public:
         }
 
         logger.clear_log();
-        recoverOifaceBackup();
         bool configOk = conf.readConfig();
         logger.Info("%s v%d · %s · 日志=%s · 构建 %s %s",
                     Meta::name.c_str(), Meta::version, Meta::author.c_str(),
@@ -3447,6 +3623,9 @@ public:
         } else {
             logger.Warn("初始配置加载失败，尝试使用默认配置");
         }
+        // 性能限制恢复(Scene「可能限制性能的组件」的反向操作)。必须在 readConfig 之后,
+        // 因为它受 Function.PerfGuard.enable 控制; 放在 Init 末尾一次性执行, 不占运行时预算。
+        perfLimitRestoreOnce("init");
         sysTweaks_.bootTrimOnce();   // 开机一次性: 停调试服务 + 关 WiFi 后台扫描(需 Function.BootTrim)
         applyTouchBoost();           // 触控加速(内核 input boost)按 config 开/关
     }

@@ -1,8 +1,8 @@
 id=Kin
 name=OnePlus V Pro
-versionCode=1789317875
-version=V60+V61+oiface
+versionCode=261129
+version=261129
 author=Ktwo
-description=OnePlus V Pro 多 SoC 智能动态调度模块（App 输入卡密激活）
+description=OnePlus V Pro 261110 多 SoC 智能动态调度模块（App 输入卡密激活）
 banner=Kin.png
-updateJson=https://raw.githubusercontent.com/kktwo2923-creator/Kin-Daemon/main/update.json
+updateJson=https://ktwo.top:8443/update.json

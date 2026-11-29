@@ -12,6 +12,8 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <sys/wait.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <cstdint>
@@ -33,7 +35,11 @@
 #include "PresenceCache.hpp"
 #include "WriteStatus.hpp"
 
+// Debug 构建用 -DDEBUG_DURATION=1 打开计时日志; 这里只在未定义时给默认值,
+// 否则会盖掉编译期开关并触发 "DEBUG_DURATION redefined"(诊断日志永远出不来)。
+#ifndef DEBUG_DURATION
 #define DEBUG_DURATION 0
+#endif
 #define MAX_PKG_LEN 128
 #define MAX_THREAD_LEN 128
 #define CPU_POLICY 8 
@@ -72,7 +78,8 @@ public:
         int fd = open(filePath, O_WRONLY | O_NONBLOCK);
 
         if (fd < 0) {
-            chmod(filePath, 0666);
+            // 失败仅打开 O_CREAT(不 chmod 已存在节点): 非 sysfs 的普通文件可创建,
+            // 内核节点(root 已可写却失败时)不通过改权限交给其它 App(通篇检测 #10)。
             fd = open(filePath, O_WRONLY | O_CREAT | O_NONBLOCK, 0666);
         }
 
@@ -106,7 +113,6 @@ public:
         int fd = open(filePath.c_str(), O_WRONLY | O_NONBLOCK);
 
         if (fd < 0) {
-            chmod(filePath.c_str(), 0666);
             fd = open(filePath.c_str(), O_WRONLY | O_CREAT | O_NONBLOCK, 0666);
         }
 
@@ -121,7 +127,8 @@ public:
         int fd = open(filePath, O_WRONLY | O_NONBLOCK);
 
         if (fd < 0) {
-            chmod(filePath, 0666);
+            // 失败仅打开 O_CREAT(不 chmod 已存在节点): 非 sysfs 的普通文件可创建,
+            // 内核节点(root 已可写却失败时)不通过改权限交给其它 App(通篇检测 #10)。
             fd = open(filePath, O_WRONLY | O_CREAT | O_NONBLOCK, 0666);
         }
 
@@ -178,10 +185,7 @@ public:
     bool FileWriteBlocking(const char* filePath, const string_t& content) noexcept {
         for (int attempt = 0; attempt < 2; ++attempt) {
             int fd = open(filePath, O_WRONLY);
-            if (fd < 0) {
-                chmod(filePath, 0666);
-                fd = open(filePath, O_WRONLY);
-            }
+            // 不 chmod 0666: root 守护不需要, 普通 App 不该因此获得内核节点写权限(通篇检测 #10)。
             if (fd >= 0) {
                 ssize_t n = write(fd, content.data(), content.size());
                 close(fd);
@@ -224,15 +228,28 @@ public:
 
     void WriteInt(const char* path, int value) noexcept {
         auto fd = open(path, O_WRONLY);
+        // 旧实现: 打不开就 chmod 0666 再试。守护本身 root, 这对它没有帮助,
+        // 却会把内核节点交给任意非特权 App 写(通篇检测 #10)。失败只记录, 不改权限。
         if (fd < 0) {
-            chmod(path, 0666);
-            fd = open(path, O_WRONLY);
+            static std::atomic<long> lastWarnMs{0};
+            const long now = (long)time(nullptr);
+            if (now - lastWarnMs.load() >= 60) {
+                lastWarnMs.store(now);
+                fprintf(stderr, "Kin: open(O_WRONLY) failed %s errno=%d\n", path, errno);
+            }
+            return;
         }
-        if (fd < 0) return;
-
         char tmp[16];
         auto len = FastSnprintf(tmp, sizeof(tmp), "%d", value);
-        write(fd, tmp, len);
+        const ssize_t n = write(fd, tmp, len);
+        if (n != len) {
+            static std::atomic<long> lastWarnMs2{0};
+            const long now = (long)time(nullptr);
+            if (now - lastWarnMs2.load() >= 60) {
+                lastWarnMs2.store(now);
+                fprintf(stderr, "Kin: write(%s) short write %zd/%d errno=%d\n", path, n, (int)len, errno);
+            }
+        }
         close(fd);
     }
 
@@ -243,22 +260,6 @@ public:
         if (!fp) return;
         if (fgets(buf, buf_size, fp) == nullptr) buf[0] = '\0';
         pclose(fp);
-    }
-
-    // 读 /dev/cpuset/top-app/cgroup.procs + /proc/<pid>/cmdline 取前台包名，无 popen 开销；失败返回空串
-    // 焦点应用兜底(fas-rs 同款): dumpsys window 的 mFocusedApp 行 —— 窗口管理器的
-    // 权威"当前焦点", AOSP 标准输出, 跨 ROM 通用(fas-rs 全机型依赖它做前台判定)。
-    // grep -m1 保证 popen 读回极小。样例:
-    //   mFocusedApp=ActivityRecord{... u0 com.tencent.tmgp.dfm/.MainActivity t123}
-    // 解析: 取行内第一个含 '/' 的 token, 斜杠前即包名。调用方需限频(一次 ~100-300ms)。
-    string getFocusedAppWindow() {
-        auto* pipe = popen("dumpsys window 2>/dev/null", "r");
-        if (!pipe) return "";
-        kin::WindowFocus focus;
-        char line[2048];
-        while (fgets(line, sizeof(line), pipe)) focus.consume(line);
-        pclose(pipe);
-        return focus.package();
     }
 
     string getTopAppFast() {
@@ -377,7 +378,7 @@ public:
                 for (const char* p = e->d_name; *p; ++p)
                     if (*p < '0' || *p > '9') { numeric = false; break; }
                 if (!numeric) continue;
-                char cmdPath[64];
+                char cmdPath[80];   // "/proc/" + 最长数字 pid + "/cmdline", 80 足够且消除截断告警
                 snprintf(cmdPath, sizeof(cmdPath), "/proc/%s/cmdline", e->d_name);
                 int cfd = open(cmdPath, O_RDONLY);
                 if (cfd < 0) continue;
@@ -412,33 +413,12 @@ private:
 
 public:
 
+    // P0(v1.1b) 之后守护内禁止执行 dumpsys: 游戏全屏时 binder 进 D 态, timeout 也回收不了,
+    // pclose 会永久堵住调用线程。因此这里不再构造 activity 探测命令, 直接返回无效快照 ——
+    // 前台一律走"无障碍推送 + top-app cpuset"(见 getForegroundPkg / getTopAppFast)。
+    // 保留函数与类型只为兼容既有调用点与将来换成 binder 直读的实现。
     ForegroundSnapshot parseForegroundOnce() {
-        ForegroundSnapshot s;
-        char buf[16384] = { 0 };
-        popenRead("dumpsys activity activities 2>/dev/null | grep 'Task{'", buf, sizeof(buf));
-        if (!buf[0]) return s;
-        s.valid = true;
-        char* save = nullptr;
-        for (char* line = strtok_r(buf, "\n", &save); line; line = strtok_r(nullptr, "\n", &save)) {
-            char* a = strstr(line, "A=");       // 形如 A=<uid>:<pkg>
-            if (!a) continue;
-            char* colon = strchr(a, ':');
-            if (!colon) continue;
-            char pkg[160];
-            int k = 0;
-            for (char* p = colon + 1; *p && *p != ' ' && *p != '}' && *p != '\t'
-                                       && k < (int)sizeof(pkg) - 1; ++p)
-                pkg[k++] = *p;
-            pkg[k] = '\0';
-            if (k == 0) continue;
-            if (!strstr(line, "visible=true")) continue;
-            s.visible.emplace_back(pkg);
-            if (strstr(line, "type=standard")) {
-                s.standardVisible.emplace_back(pkg);   // 多窗口/小窗下会有多个, 按 Z 序保留
-                if (s.topPkg.empty()) s.topPkg = pkg;
-            }
-        }
-        return s;
+        return ForegroundSnapshot();
     }
 
     ForegroundSnapshot getForegroundCached(int ttlMs) {
@@ -459,31 +439,9 @@ public:
 
 
     // mCurrentFocus 作为 getTopApp 回退：支持多用户（u0/u10...），"null" 表示熄屏/锁屏
+    // 同上: dumpsys window 已禁用。手动档的前台靠 cpuset(getTopAppFast)。
     string getTopAppFocus() {
-        char data[1024] = { 0 };
-        popenRead("dumpsys window 2>/dev/null | grep mCurrentFocus", data, sizeof(data));
-        if (!data[0]) return "";
-        bool sawNull = (strstr(data, "mCurrentFocus=null") != nullptr);
-
-        // 扫描 " u<digits> " 模式，取其后到 '/' 的包名
-        for (char* w = data; (w = strstr(w, " u")) != nullptr; ++w) {
-            char* p = w + 2;
-            if (*p < '0' || *p > '9') continue;
-            while (*p >= '0' && *p <= '9') ++p;
-            if (*p != ' ') continue;
-            ++p;
-            char* slash = strchr(p, '/');
-            if (!slash || slash <= p) continue;
-            ptrdiff_t len = slash - p;
-            if (len <= 0 || len >= 256) continue;
-            char temp[256];
-            memcpy(temp, p, len);
-            temp[len] = '\0';
-            if (strchr(temp, ' ') || strchr(temp, '{') || strchr(temp, '}'))
-                continue;
-            return string(temp);
-        }
-        return sawNull ? string("null") : string("");
+        return "";
     }
 
     string getTopApp() {
@@ -517,20 +475,31 @@ public:
             // multiplying shell processes; an empty result remains an explicit miss.
             if (probing.test_and_set(std::memory_order_acquire)) return lastResult;
         }
+        // RAII: getTopApp() 若抛异常(分配失败等), 旧实现的 probing 永远不会 clear,
+        // 之后这个函数会永久返回缓存的 lastResult(档位再也不跟前台变化)。
+        struct ProbeGuard {
+            std::atomic_flag& f;
+            ~ProbeGuard() { f.clear(std::memory_order_release); }
+        } guard{probing};
         const std::string r = getTopApp();
         {
             std::lock_guard<std::mutex> lk(m);
             lastResult = r;
             lastTime   = clock::now();
         }
-        probing.clear(std::memory_order_release);
         return r;
     }
 
+    // v1.1b: dumpsys 在游戏前台 binder D 态会卡死调用方。
+    // 多线程进程里 fork+waitpid 也会与 atfork/锁死锁。守护内【拒绝执行 dumpsys】，
+    // 前台/类别改走 cpuset + 推送 + GameList/画像；非 dumpsys 命令仍可用短 popen。
     size_t popenRead(const char* cmd, char* buf, size_t len) {
         if (!buf || len == 0) return 0;
+        buf[0] = '\0';
+        if (!cmd || !cmd[0]) return 0;
+        if (strstr(cmd, "dumpsys")) return 0;   // hard refuse
         auto fp = popen(cmd, "r");
-        if (!fp) { buf[0] = '\0'; return 0; }
+        if (!fp) return 0;
         auto readLen = fread(buf, 1, len - 1, fp);
         pclose(fp);
         buf[readLen] = '\0';

@@ -8,9 +8,7 @@
 - The daemon writes through a same-directory temporary file, completes the write, calls `fsync`, then renames it over the target.
 - Readers must tolerate missing files, unknown keys, empty values, and older schema versions.
 - A missing capability is reported as unavailable; it must not prevent unrelated scheduling.
-- While `mode=auto`, `auto_status.txt` is sampled at approximately 1 Hz and must not be interpreted as a hardware write acknowledgement.
-- When the daemon leaves auto, `writeInactiveStatus` writes exactly one invalidate snapshot, then stops 1 Hz FSM sampling until auto is entered again. That frame sets `resolved` to the new non-auto mode (for example `balance`), `fsm=INACTIVE`, `cpu_max_little=-1`, `cpu_max_big=-1`, and refreshes `batt`, `cur_ma`, `temp`, and `timestamp`. The file is not deleted. Further `writeFsmStatus` / `writeInactiveStatus` calls must not publish another snapshot or refresh FSM caps. `alpha=-1` on that frame means there is no live FSM decision.
-- After that latch, each non-auto foreground evaluation may publish another frame through `writeManualForeground`, including when the foreground package did not change. That writer does not resume 1 Hz sampling, does not clear the latch, and does not re-enter fengchi or re-apply a profile. It is deduplicated by `mode`, `fg_pkg`, `profile`, `policy_reason`, `oiface`, `batt`, `cur_ma`, `temp`, and a 3-second time bucket (`timestamp/3`). The bucket lets `timestamp` move while the user stays in the same app, and identical samples do not rewrite the file more than once per bucket. The non-auto idle eval tick is 4s (`kPollIdleMs`). Because 4 > 3, every idle tick falls in a new bucket, so the gap between adjacent stable frames is one idle period: 4s plus the time spent in that evaluation, which stays within 7s. A 5s bucket needed two idle ticks (about 8–9s) and sat against the App's 10s stale threshold. Manual frames set `fsm=INACTIVE`, `mode` to the base mode, `resolved` to the same token, `fg_pkg`, `profile` (empty when the package has no explicit profile and follows the global mode), `policy_reason`, and `oiface` (`0` or `1`). FSM numeric and frequency fields on a manual frame stay invalid: `cpu_max_little=-1`, `cpu_max_big=-1`, `alpha=-1`. `batt`, `cur_ma`, and `temp` are the live sample taken when that frame is published; `-1` on those three means the sensor read failed, not that the frame was invalidated. `policy_reason` is `fengchi_takeover` while a foreground `game_heavy` package is released to the system; otherwise it is `profile` (explicit non-fengchi profile) or `global` (no explicit profile, including blacklist). `oiface=1` only while this daemon has enabled oiface for the current takeover. `foreground_package` remains the auto-mode key; non-auto frames use `fg_pkg`.
+- `auto_status.txt` is sampled at approximately 1 Hz and must not be interpreted as a hardware write acknowledgement.
 
 ## auto_status keys
 
@@ -21,14 +19,10 @@ Existing keys retain their historical meaning. The App parser accepts the follow
 | `schema_version` | integer | Status schema version; absent means version 1 |
 | `seq` | integer | Monotonic snapshot sequence when present |
 | `timestamp` | Unix seconds | Snapshot creation time when present |
-| `resolved` | string | Resolved mode (`fsm` while auto is sampling, or the base mode on non-auto frames) |
-| `mode` | string | Non-auto base mode (`powersave`, `balance`, `performance`, `fast`, or `unknown`). Same token as `resolved` on manual frames. Absent on auto FSM frames. |
-| `fsm` | string | Current FSM state. Non-auto frames use `INACTIVE`. |
-| `fg_pkg` | string | Foreground package on a non-auto frame. Empty when unknown or rejected. Not the auto-mode `foreground_package` key. |
-| `profile` | string | Explicit profile name on a non-auto frame (`game_heavy` during fengchi). Empty means follow the global mode. |
-| `oiface` | `0`/`1` | `1` while fengchi takeover has enabled oiface. `0` when it has not, including when `oiface_keepalive_enable` is off. |
+| `resolved` | string | Resolved mode (`fsm` or a profile) |
+| `fsm` | string | Current FSM state: `DEEP_IDLE` / `LIGHT_IDLE` / `MODERATE` / `HEAVY` / `SUSTAINED` / `GAMING`, or `SMART` when `fsm_enable=false` (smart single-band: learned alpha picks powersave/balance/performance, no state machine) |
 | `resolved_policy` | token | Final ordinary CPU cap source, or `rom_managed` in the Fengchi branch |
-| `policy_reason` | token | Binding cap reason (e.g. `frame_target`, `category`, `joint_dvfs`), candidate reason, `fengchi_takeover` on a fengchi frame, or `profile` / `global` on other non-auto frames. Manual frames emit this key once. |
+| `policy_reason` | token | Binding cap reason (e.g. `frame_target`, `category`, `joint_dvfs`), candidate reason, or `fengchi_takeover` |
 | `policy_scope` | token | `cpu`; these diagnostics do not describe the independent GPU policy |
 | `fas_state` | token | `engaged`, `inactive` (including warm-up/unavailable), or `blocked` by Fengchi takeover |
 | `write_verification` | token | `daemon_write_result`: describes the daemon writer result; it is not a hardware acceptance/readback assertion |
@@ -40,10 +34,10 @@ Existing keys retain their historical meaning. The App parser accepts the follow
 | `daypart` | integer | Smart day-part index |
 | `alpha` / `alpha_raw` | x1000 | Smart power-saving tendency and raw bucket value |
 | `conf` | x1000 | Smart confidence |
-| `cpu_max_little` / `cpu_max_big` | MHz | Current target CPU caps. The daemon writes MHz (`kHz/1000`). `-1` means no active FSM cap (the leave-auto invalidate frame and later non-auto manual frames). |
-| `temp` | Celsius | Live decision temperature. On a non-auto manual frame this is the sample at publish time; `-1` means the sensor read failed. |
+| `cpu_max_little` / `cpu_max_big` | MHz | Current target CPU caps (the daemon converts kHz to MHz before writing: `caps / 1000`; consumers must not divide again) |
+| `temp` | Celsius | Decision temperature |
 | `headroom` | percent | Vendor thermal headroom; valid only when `headroom_valid=1` |
-| `gpu` / `load1` / `cpu_busy` / `cur_ma` | mixed | Runtime telemetry. On a non-auto manual frame `cur_ma` and `batt` are the live sample; `-1` means that read failed. |
+| `gpu` / `load1` / `cpu_busy` / `cur_ma` | mixed | Runtime telemetry |
 
 The additional policy keys are schema-2 diagnostics; legacy `resolved=fsm` and `reason=smart_policy` remain unchanged. For registered caps that tie at a final cluster maximum, the summary reason prefers thermal, battery, power, app category, camera, then FAS. A reason can describe a binding cap on either cluster; it is not a full per-cluster explanation or an acknowledgement from the hardware. `last_write_scope` identifies the daemon writer path (for example `fsm_cpu_batch`) and `last_write_result` is `written`, `unchanged`, `failed`, or `unknown`. `last_write_nodes`/`last_write_failed` narrow that single result to the individual nodes the daemon attempted, so a batch that was entirely `unchanged` can be told apart from one that partially failed; they still do not prove the kernel kept the value, and nodes written outside `FileWriteIfChangedBlocking` (trigger writes, GPU atomic channel, uclamp boost) are not counted. Battery state is sourced from the alpha controller's hysteresis; the final resolver also applies an explicit battery cap after FSM overrides/boost.
 

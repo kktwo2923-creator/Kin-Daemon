@@ -17,8 +17,8 @@
 #include "JsonConfig.hpp"
 #include "Config.hpp"
 #include "Utils.hpp"
+#include "RuntimeHints.hpp"
 #include "Logger.hpp"
-#include "FengchiTakeover.hpp"
 
 using namespace Config;
 
@@ -516,12 +516,18 @@ public:
 
         if (freqCount <= 0) return false;
 
+        // kgsl 的 pwrlevel 0 = 最高频; available_frequencies 多数平台按降序输出(下标即 pwrlevel),
+        // 但也有内核升序输出 —— 直接用下标会把"限频"写成"满频"。按首尾大小判断方向再换算。
+        const bool desc = (freqCount < 2) || (freqs[0] > freqs[freqCount - 1]);
+        auto toPwr = [&](int idx) { return desc ? idx : (freqCount - 1 - idx); };
+
         if (mhzMax > 0) {
             long long targetHzLL = static_cast<long long>(mhzMax) * 1000000LL;
             if (targetHzLL > 2147483647LL) return maxDone && minDone;
 
             int targetHz = static_cast<int>(targetHzLL);
-            int maxPwr = freqCount - 1; // 默认最低档，防目标低于全部档位时误写 max_pwrlevel=0
+            // 默认"最低档"(pwrlevel = freqCount-1), 防目标低于全部档位时误写成最高档。
+            int bestIdx = desc ? (freqCount - 1) : 0;
             int bestDiff = 0x7FFFFFFF;
 
             for (int i = 0; i < freqCount; i++) {
@@ -530,13 +536,13 @@ public:
 
                     if (diff < bestDiff) {
                         bestDiff = diff;
-                        maxPwr = i;
+                        bestIdx = i;
                     }
                 }
             }
 
             char pwrBuf[16];
-            int pwrLen = FastSnprintf(pwrBuf, sizeof(pwrBuf), "%d", maxPwr);
+            int pwrLen = FastSnprintf(pwrBuf, sizeof(pwrBuf), "%d", toPwr(bestIdx));
 
             if (writeSysfs(maxPwrPath, pwrBuf, pwrLen)) {
                 maxDone = true;
@@ -548,7 +554,7 @@ public:
             if (targetHzLL > 2147483647LL) return maxDone && minDone;
 
             int targetHz = static_cast<int>(targetHzLL);
-            int minPwr = freqCount - 1;
+            int bestIdx2 = desc ? (freqCount - 1) : 0;
             int bestDiff = 0x7FFFFFFF;
 
             for (int i = 0; i < freqCount; i++) {
@@ -557,13 +563,13 @@ public:
 
                     if (diff < bestDiff) {
                         bestDiff = diff;
-                        minPwr = i;
+                        bestIdx2 = i;
                     }
                 }
             }
 
             char pwrBuf[16];
-            int pwrLen = FastSnprintf(pwrBuf, sizeof(pwrBuf), "%d", minPwr);
+            int pwrLen = FastSnprintf(pwrBuf, sizeof(pwrBuf), "%d", toPwr(bestIdx2));
 
             if (writeSysfs(minPwrPath, pwrBuf, pwrLen)) {
                 minDone = true;
@@ -574,7 +580,6 @@ public:
     }
 
     void gpuFreqControl() {
-        if (kin::fengchiHandsOff.load(std::memory_order_acquire) != 0) return;
         int mhzMin = Fastatoi(GpuFreq::min_freq.c_str());
         int mhzMax = Fastatoi(GpuFreq::max_freq.c_str());
 
@@ -610,7 +615,6 @@ public:
     }
 
     void gpuFreqControlCustom(const string_t& customMin, const string_t& customMax) {
-        if (kin::fengchiHandsOff.load(std::memory_order_acquire) != 0) return;
         int mhzMin = Fastatoi(customMin.c_str());
         int mhzMax = Fastatoi(customMax.c_str());
 
@@ -770,8 +774,10 @@ public:
 
         // 自适应轮询：1s 快轮询防御 ROM(风驰/perfd)覆盖；连续 kStableN 次回读无漂移则
         // 退避一级(+1s, 上限 3s)；检测到漂移/目标变化立即恢复 1s。兜底强制重写仍按 ~10s。
-        constexpr int kFastMs  = 1000;
+        constexpr int kFastMs  = 1000;   // 亮屏
         constexpr int kMaxMs   = 3000;
+        constexpr int kIdleFastMs = 10000;  // 息屏: GPU 无负载、FSM 目标 120s 才变, 1s 回读纯空转
+        constexpr int kIdleMaxMs  = 30000;
         constexpr int kStableN = 5;
         constexpr int kForceMs = 10000;
 
@@ -789,13 +795,13 @@ public:
             // 读原子快照而非全局 string：重载线程并发改写 string 时读 c_str() 是悬垂指针 UB
             int mhzMin = GpuFreq::min_mhz.load(std::memory_order_relaxed);
             int mhzMax = GpuFreq::max_mhz.load(std::memory_order_relaxed);
-            // 风驰接管期间不把基础档 GPU 上限写回去。清掉上次目标, 松手后的新目标会重新落地。
-            if (kin::fengchiHandsOff.load(std::memory_order_acquire) != 0) {
-                lastTargetMin = -1;
-                lastTargetMax = -1;
-                mhzMin = 0;
-                mhzMax = 0;
-            }
+            // 息屏分档: 把快轮询/退避上限一起抬高。亮屏后第一轮就会把 intervalMs 拉回 1s
+            // (下面的漂移检测/目标变化仍走 kFastMs, 不会漏纠)。
+            const bool screenOff = kin::gScreenOff.load(std::memory_order_relaxed) != 0;
+            const int fastMs = screenOff ? kIdleFastMs : kFastMs;
+            const int maxMs  = screenOff ? kIdleMaxMs  : kMaxMs;
+            if (intervalMs < fastMs) intervalMs = fastMs;
+            if (intervalMs > maxMs)  intervalMs = maxMs;
 
             if (mhzMin <= 0 && mhzMax <= 0) {
                 intervalMs   = kFastMs;
@@ -836,8 +842,8 @@ public:
                         logger.Debug("GPU min/max 漂移(被系统覆盖), 恢复 1s 快轮询");
                     intervalMs  = kFastMs;
                     stableCount = 0;
-                } else if (intervalMs < kMaxMs && ++stableCount >= kStableN) {
-                    intervalMs  = (intervalMs + kFastMs > kMaxMs) ? kMaxMs : intervalMs + kFastMs;
+                } else if (intervalMs < maxMs && ++stableCount >= kStableN) {
+                    intervalMs  = (intervalMs + fastMs > maxMs) ? maxMs : intervalMs + fastMs;
                     stableCount = 0;
                 }
             }

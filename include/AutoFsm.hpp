@@ -168,6 +168,19 @@ public:
         return (state_ >= 0 && state_ < COUNT) ? N[state_] : "?";
     }
     int state() const { return state_; }
+
+    // 清空运行时状态(模式切换/整档↔FSM 往返时用): 残留的 gamingStreak_ 会让切回后的第一拍
+    // 直接判成 GAMING(25s 最小驻留), cpuEst_ 残留会让第一拍沿用过期的平滑值。
+    // 不重置 hwProbed_/hwmax(硬件信息与状态无关)。
+    void reset() {
+        state_ = LIGHT_IDLE;
+        pending_ = LIGHT_IDLE;
+        pendingTicks_ = 0;
+        enterSec_ = 0;
+        gamingStreak_ = 0;
+        cpuEst_ = -1;
+        sessionStartSec_ = 0;
+    }
     // 本机各簇 cpuinfo_max_freq(kHz, 0=未探到); 供按 App 类别钳制上限(× pct/100)用。
     int hwMaxL() const { return hwmaxL_; }
     int hwMaxB() const { return hwmaxB_; }
@@ -179,11 +192,11 @@ public:
     // 每状态 GPU 上限百分比(对齐 ASB 每状态 GPU 包络;空闲低、游戏满)。0=不改(由调用方决定)。
     static int gpuPctForState(int st) {
         switch (st) {
-            case DEEP_IDLE:  return 40;   // 息屏: 压低 GPU 上限省电(不残留上一档的高值)
-            case LIGHT_IDLE: return 45;   // ASB 把电池档 GPU 地板抬到 45% 防滚动卡顿
-            case MODERATE:   return 60;
-            case HEAVY:      return 85;
-            case SUSTAINED:  return 80;
+            case DEEP_IDLE:  return 20;   // 息屏: 压低 GPU 上限省电(不残留上一档的高值)
+            case LIGHT_IDLE: return 30;   // 轻度使用压到 30%
+            case MODERATE:   return 50;
+            case HEAVY:      return 50;
+            case SUSTAINED:  return 50;
             case GAMING:     return 100;
             default:         return 0;
         }

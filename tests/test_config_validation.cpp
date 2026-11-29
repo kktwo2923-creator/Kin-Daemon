@@ -9,7 +9,7 @@ int main() {
     kin::validatePolicyEntry(fsm, true);
     if (fsm.maxL != -1 || fsm.maxB != -1 || fsm.gpu != 0 || fsm.cores[0] != 1) return 5;
     kin::AutoModeConfigValues v{-1, 99, 20, 30, 5, 5, 200, 31, -1, 100,
-                                10, 200, 2000, -1, 101, 1, 0, 1000, 999,
+                                10, 200, 2000, -1, 101, 1, 0, 1000,
                                 -1.0f, 5.0f, 40.0f, 24, -1, 1, 1001, 0,
                                 20, 20, 60, 60, 30};
     kin::validateAutoModeConfig(v);
@@ -18,13 +18,13 @@ int main() {
         v.exploreOffset != 60 || v.rewardStep != 8 || v.cameraPct != 80 ||
         v.gameUclamp != 20 || v.boostValue != 128 || v.boostPsi != 20 ||
         v.boostBusy != 85 || v.boostCapPct != 100 || v.throttleBigPct != 80 ||
-        v.throttleCriticalPct != 70 || v.fasTargetFps != 0 ||
+        v.throttleCriticalPct != 70 ||
         v.throttleW != 7.5f || v.throttleCriticalW != 9.5f || v.boostJankLoad != 4.0f ||
         v.nightStart != 23 || v.nightEnd != 6 || v.tickSec != 2 || v.learnRate != 80 ||
         v.drainHigh != 14 || v.warmTemp != 50 || v.coolTemp != 55 || v.hotTemp != 60 ||
         v.veryHotTemp != 80 || v.vetoTemp != 60) return 1;
     v = {20, 10, 60, 50, 80, 40, 55, 10, 100, 20,
-         80, 20, 128, 20, 85, 100, 80, 60, 120, 7.5f, 9.5f, 4.0f,
+         80, 20, 128, 20, 85, 100, 80, 60, 7.5f, 9.5f, 4.0f,
          23, 6, 2, 80, 14, 50, 55, 70, 80, 60};
     kin::validateAutoModeConfig(v);
     if (v.lowBatt != 20 || v.critBatt != 10 || v.thermalExit != 50 || v.antiHard != 40) return 2;

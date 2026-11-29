@@ -6,6 +6,7 @@
 #include "Logger.hpp"
 #include <stdexcept>
 #include <cstring>
+#include <cctype>
 
 using namespace Config;
 using namespace qlib;
@@ -51,9 +52,19 @@ public:
         fprintf(stderr, "Kin mode.txt: %s\n", usedPath);
         std::string temp;
         getline(file, temp);
-        size_t end = temp.find_last_not_of(" \t\r\n");
-        if (end != std::string::npos) temp.erase(end + 1);
-        else                          temp.clear();
+        // UTF-8 BOM: Windows 记事本保存会带上, 否则 token 变成 "\xEF\xBB\xBFauto" 直接判非法。
+        if (temp.size() >= 3 && (unsigned char)temp[0] == 0xEF &&
+            (unsigned char)temp[1] == 0xBB && (unsigned char)temp[2] == 0xBF)
+            temp.erase(0, 3);
+        // 两端空白(旧实现只裁尾部: 手写 " auto" 会被判成非法值而回退 balance)。
+        {
+            const size_t b = temp.find_first_not_of(" \t\r\n");
+            const size_t e = temp.find_last_not_of(" \t\r\n");
+            temp = (b == std::string::npos) ? std::string() : temp.substr(b, e - b + 1);
+        }
+        // 归一化大小写: README 允许直接编辑 mode.txt, "Auto"/"BALANCE" 应同样生效
+        // (switchConfig 是大小写敏感的精确匹配)。
+        for (char& c : temp) c = (char)std::tolower((unsigned char)c);
         mode = std::move(temp);
     }
 
@@ -278,7 +289,7 @@ public:
         Cpuset::system_background = ""; Cpuset::restricted = "";
         LaunchBoost::enable = false; LaunchBoost::boost_rate_limit_ms = 35;
         OfficialMode::enable = false;
-        SysTune::enable = true; BootTrim::enable = false;
+        SysTune::enable = true; BootTrim::enable = false; PerfGuard::enable = true;
         BgTrim::enable = false; BgTrim::interval_s = 90;
         TouchBoost::enable = false; TouchBoost::duration_ms = 1200; TouchBoost::level_pct = 55;
         Scheduler::enable = false;
@@ -297,7 +308,7 @@ public:
         AutoMode::low_batt = 20; AutoMode::crit_batt = 10;
         AutoMode::night_start = 23; AutoMode::night_end = 6;
         AutoMode::tick_sec = 2; AutoMode::learn_rate = 80; AutoMode::drain_high = 14;
-        AutoMode::cool_lean = ""; AutoMode::battery_bias = 0;
+        AutoMode::cool_lean = ""; AutoMode::charge_lean = ""; AutoMode::battery_bias = 0;
         AutoMode::dt_vhot = 80; AutoMode::dt_hot = 40; AutoMode::dt_drainy = 30;
         AutoMode::dt_sustained = 20; AutoMode::dt_thermal_hit = 100; AutoMode::dt_clean_cool = -60;
         AutoMode::dt_thermal_hit_skin_cool = 50;
@@ -314,8 +325,8 @@ public:
         AutoMode::auto_battery_enable = true; AutoMode::night_quiet_enable = true;
         AutoMode::fsm_sustained_enter = 54; AutoMode::fsm_sustained_exit = 48;
         AutoMode::fsm_warmup_grace_s = 45; AutoMode::fsm_warmup_bypass_temp = 60;
-        AutoMode::fas_enable = true; AutoMode::fas_target_fps = 0; AutoMode::fas_auto_game = false;
         AutoMode::gamelist_enable = true; AutoMode::auto_dnd = false;
+        AutoMode::fsm_enable = true;
         AutoMode::fsm_weighted_load = true; AutoMode::fsm_joint_dvfs = true; AutoMode::game_uclamp_min = 20;
         AutoMode::game_fpsgo = false;
         AutoMode::power_enable = true; AutoMode::power_boost_value = 128;
@@ -330,8 +341,8 @@ public:
         AutoMode::quiet_night_enable = true; AutoMode::quiet_night_tick_ms = 300000;
         AutoMode::oiface_keepalive_enable = true;
         AutoMode::app_policy_enable = true; AutoMode::app_policy_core_enable = false;
-        // 游戏态调速器切换: 删键回到内置默认(hm/hmbird/scx), 不残留用户旧偏好列表。
-        AutoMode::gaming_gov = "hm,hmbird,scx";
+        // 游戏态调速器: 删键回到空(Kin 不强切; 系统接管靠 game_heavy HW 窗口)。
+        AutoMode::gaming_gov = "";
 
         AppProfile::modelCount      = 0;
         AppProfile::blacklistCount  = 0;
@@ -366,9 +377,10 @@ public:
     }
 
     bool readConfig() {
-        resetState();
-        publishGpuSnapshot();   // 重载期间/失败时与清空后的 string 保持一致
-
+        // 先读文件并解析, 成功后才 resetState() 覆盖全局配置。
+        // 旧实现一进函数就 resetState(): 热重载时文件正处于「被编辑器清空/写到一半/临时不可读」
+        // 的瞬间, readConfig 返回 false, 但全局配置已经被清成编译期默认值, 而调用方只打一行
+        // 「跳过应用」就继续跑 —— 用户配置静默失效, 直到下一次成功的重载(可能永不发生)。
         const char* configPaths[] = {
             configPath,
             "/storage/emulated/0/Android/Kin/config.json"
@@ -389,6 +401,10 @@ public:
                           std::istreambuf_iterator<char>());
         int rc = json::parse(&json, text.data(), text.data() + text.size());
         if (rc != 0) { logger.Error("解析 config.json 失败 错误码: %d", rc); return false; }
+
+        // 解析成功之后才改动全局状态: 失败路径保持上一份有效配置(启动期则在构造默认值上继续)。
+        resetState();
+        publishGpuSnapshot();
 
         // ---- meta ----（loglevel 须在其余节点解析前生效）
         try {
@@ -450,6 +466,16 @@ public:
             logger.Warn("情景模式无效: '%s'，回退到 balance", mode.c_str());
             mode = "balance";
         }
+        // mode=auto 但 App 侧智能开关关着(settings.json 的 Function.AutoMode.enable=false):
+        // applyCurrentMode 不会进 FSM, 却仍把 mode 留成 auto —— 日志/基础档与实际执行对不上。
+        // 这里在内存里落回 balance。
+        // 【刻意不写 mode.txt】: 那是 App 的写入面, 守护回写会与 App 的切档(tmp+mv)竞争,
+        // 把一个"配置不一致"变成两个写者的竞态。App 仍会显示"智能调度中"并靠 ageS 灰显 ——
+        // 这在该场景下是正确的(开关确实是关的), 且 App 的正常关闭流程会自己把 mode.txt 改成 balance。
+        if (mode == "auto" && !Config::AutoMode::enable) {
+            logger.Warn("mode.txt=auto 但 AutoMode.enable=false，按 balance 执行");
+            mode = "balance";
+        }
         logger.Info("当前情景模式: %s", mode.c_str());
 
         parseBlacklist();
@@ -497,23 +523,13 @@ public:
             char* mode = sep + 1;
             while (*mode == ' ' || *mode == '\t') mode++;
             if (!*mode) continue;
-            // 可选第三列 = FAS 目标帧率(如 "com.x game_heavy 120")。切出 mode 后的下一 token 尝试解析为整数。
-            int fps = 0;
+            // 可选第三列曾为 FAS 目标帧率；FAS 已撤，截断 mode 后忽略兼容列（不解析 fps）。
             char* msep = mode;
             while (*msep && *msep != ' ' && *msep != '\t') msep++;
-            if (*msep) {
-                *msep = '\0';
-                char* fpsTok = msep + 1;
-                while (*fpsTok == ' ' || *fpsTok == '\t') fpsTok++;
-                if (*fpsTok >= '0' && *fpsTok <= '9') {
-                    int v = atoi(fpsTok);
-                    if (v >= 20 && v <= 240) fps = v;   // 合理帧率区间, 越界忽略
-                }
-            }
+            if (*msep) *msep = '\0';
             if (AppProfile::perAppCount < Config::AppProfile::MAX_PERAPP) {
                 AppProfile::perAppPkg  [AppProfile::perAppCount] = s;
                 AppProfile::perAppModel[AppProfile::perAppCount] = mode;
-                AppProfile::perAppFps  [AppProfile::perAppCount] = fps;
                 AppProfile::perAppCount++;
             }
         }
@@ -563,6 +579,7 @@ private:
 
             try { readBool(F["SysTune"],  "enable", SysTune::enable);  } catch (...) {}
             try { readBool(F["BootTrim"], "enable", BootTrim::enable); } catch (...) {}
+            try { readBool(F["PerfGuard"], "enable", PerfGuard::enable); } catch (...) {}
             try {
                 auto& bt = F["BgTrim"];
                 readBool(bt, "enable", BgTrim::enable);
@@ -601,7 +618,6 @@ private:
             try {
                 auto& a = F["AutoMode"];
                 readBool(a, "enable",      AutoMode::enable);
-                readBool(a, "fas_enable",      AutoMode::fas_enable);
                 readBool(a, "fsm_weighted_load", AutoMode::fsm_weighted_load);
                 readBool(a, "fsm_joint_dvfs",  AutoMode::fsm_joint_dvfs);
                 readBool(a, "game_fpsgo",      AutoMode::game_fpsgo);
@@ -631,11 +647,10 @@ private:
                 readInt (a, "power_throttle_critical_pct", AutoMode::power_throttle_critical_pct);
                 readInt (a, "power_throttle_gpu_mhz",          AutoMode::power_throttle_gpu_mhz);
                 readInt (a, "power_throttle_critical_gpu_mhz", AutoMode::power_throttle_critical_gpu_mhz);
-                readBool(a, "fas_auto_game",   AutoMode::fas_auto_game);
+                readBool(a, "fsm_enable",      AutoMode::fsm_enable);
                 readBool(a, "gamelist_enable", AutoMode::gamelist_enable);
                 readBool(a, "auto_dnd",        AutoMode::auto_dnd);
                 readStr (a, "gaming_gov",      AutoMode::gaming_gov);
-                readInt (a, "fas_target_fps",  AutoMode::fas_target_fps);
                 readStr (a, "thermal_path", AutoMode::thermal_path);
                 readInt (a, "warm_temp",   AutoMode::warm_temp);
                 readInt (a, "cool_temp",   AutoMode::cool_temp);
@@ -667,6 +682,7 @@ private:
                 readInt (a, "learn_rate",  AutoMode::learn_rate);
                 readInt (a, "drain_high",  AutoMode::drain_high);
                 readStr (a, "cool_lean",   AutoMode::cool_lean);
+                readStr (a, "charge_lean", AutoMode::charge_lean);
                 readInt (a, "battery_bias", AutoMode::battery_bias);
                 if (AutoMode::battery_bias < 0)   AutoMode::battery_bias = 0;
                 if (AutoMode::battery_bias > 300) AutoMode::battery_bias = 300;
@@ -817,7 +833,7 @@ private:
                     AutoMode::power_boost_value, AutoMode::power_boost_jank_psi,
                     AutoMode::power_boost_jank_busy, AutoMode::power_boost_cap_pct,
                     AutoMode::power_throttle_big_pct, AutoMode::power_throttle_critical_pct,
-                    AutoMode::fas_target_fps, AutoMode::power_throttle_w,
+                    AutoMode::power_throttle_w,
                     AutoMode::power_throttle_critical_w, AutoMode::power_boost_jank_load,
                     AutoMode::night_start, AutoMode::night_end, AutoMode::tick_sec,
                     AutoMode::learn_rate, AutoMode::drain_high, AutoMode::warm_temp,
@@ -842,7 +858,6 @@ private:
                 AutoMode::power_boost_cap_pct = checked.boostCapPct;
                 AutoMode::power_throttle_big_pct = checked.throttleBigPct;
                 AutoMode::power_throttle_critical_pct = checked.throttleCriticalPct;
-                AutoMode::fas_target_fps = checked.fasTargetFps;
                 AutoMode::power_throttle_w = checked.throttleW;
                 AutoMode::power_throttle_critical_w = checked.throttleCriticalW;
                 AutoMode::power_boost_jank_load = checked.boostJankLoad;
@@ -934,6 +949,15 @@ public:
     // silent=true: 仅静默载入结构体(用于 auto 占位档),不打印 "CPU簇/基础模型" 日志。
     bool loadBaseModelByName(const char* modeName, bool silent = false) {
         baseModelIdx = -1;
+        // 先清空调速器参数表: 旧实现只覆盖前 cnt 项, 新档 cnt 更小时上一档的 Name/Value 会留在
+        // 尾部, 之后 SchedParam() 会把它们写到当前 governor 上(如 performance 的 hispeed_freq
+        // 留在 powersave 档)。智能整档在 powersave/balance/performance 间来回切会频繁触发。
+        for (int i = 0; i < kClusterCount; i++) {
+            for (int j = 0; j < kMaxSchedParams; j++) {
+                schedParam[i].Name[j] = "";
+                schedParam[i].Value[j] = "";
+            }
+        }
         for (int i = 0; i < AppProfile::modelCount; i++) {
             // qlib::string operator== 已修为按内容比较；此处保守保留 strcmp（语义本就正确）
             const char* mn = AppProfile::Models[i].modeName.c_str();

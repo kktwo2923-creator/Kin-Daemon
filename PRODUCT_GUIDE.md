@@ -4,7 +4,7 @@ Kin 是一个面向普通用户的 Android 智能调度助手。它根据当前�
 
 ## 与 AZenith 的关系
 
-Kin 借鉴 AZenith 的状态优先、卡片化、能力提示和 Material 3 信息层级；当前 App 不复制 AZenith 的 Activity、页面资源、Thermalcore 或 profile writer。Kin 的 CPU/GPU/FAS/温控和应用画像仍由 Kin-Daemon 的业务逻辑负责。
+Kin 借鉴 AZenith 的状态优先、卡片化、能力提示和 Material 3 信息层级；当前 App 不复制 AZenith 的 Activity、页面资源、Thermalcore 或 profile writer。Kin 的 CPU/GPU/温控和应用画像仍由 Kin-Daemon 的业务逻辑负责。
 
 ## 用户能做什么
 

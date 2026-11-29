@@ -27,6 +27,18 @@ un_chattr_file() {
 }
 
 log_msg "开始卸载清理..."
+
+# 先停守护(通篇检测 #16): 旧版只删文件不杀进程, 导致 Kinetic 仍以已删二进制继续运行,
+# 析构还原路径不会执行, 频率/上限留在卸载前的档位, 下次装同类模块还会抢锁。
+for p in $(pidof Kinetic 2>/dev/null); do
+    kill "$p" 2>/dev/null
+done
+sleep 1
+for p in $(pidof Kinetic 2>/dev/null); do
+    kill -9 "$p" 2>/dev/null
+done
+# service.sh 的监督循环(每 2s 维护 mode.txt)也一并停掉, 避免卸载后还在写。
+pkill -f 'modules/Kin' 2>/dev/null || true
 remove_owned_vtools() {
     local target="$1"
     local source="$2"

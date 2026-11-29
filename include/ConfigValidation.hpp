@@ -36,7 +36,6 @@ struct AutoModeConfigValues {
     int boostCapPct = 100;
     int throttleBigPct = 80;
     int throttleCriticalPct = 60;
-    int fasTargetFps = 0;
     float throttleW = 7.5f;
     float throttleCriticalW = 9.5f;
     float boostJankLoad = 4.0f;
@@ -74,7 +73,6 @@ inline void validateAutoModeConfig(AutoModeConfigValues& v) noexcept {
     if (v.throttleBigPct < 10 || v.throttleBigPct > 100) v.throttleBigPct = 80;
     if (v.throttleCriticalPct < 10 || v.throttleCriticalPct > v.throttleBigPct)
         v.throttleCriticalPct = v.throttleBigPct > 10 ? v.throttleBigPct - 10 : 10;
-    if (v.fasTargetFps < 0 || v.fasTargetFps > 360) v.fasTargetFps = 0;
     if (!(v.throttleW > 0.0f) || v.throttleW >= 30.0f) v.throttleW = 7.5f;
     if (!(v.throttleCriticalW > v.throttleW) || v.throttleCriticalW > 30.0f)
         v.throttleCriticalW = std::min(30.0f, v.throttleW + 2.0f);

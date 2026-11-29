@@ -29,9 +29,9 @@ wait_boot_completed() {
 }
 
 wait_until_login() {
-    while [ "$(getprop sys.boot_completed)" != "1" ]; do
-        sleep 5
-    done
+    # 通篇检测 #17: 这里原本是对同一属性再写一个无上限的 while,
+    # 安全模式/异常开机下会永久挂住模块。复用已有的 180 秒上限等待。
+    wait_boot_completed
     # /sdcard 可能在 FUSE 就绪前不可访问；不要无限阻塞整个模块启动。
     local test_file=""
     local candidates="/sdcard/Android/.PERMISSION_TEST /storage/emulated/0/Android/.PERMISSION_TEST"
@@ -186,13 +186,31 @@ if [ -f "$MODDIR/.cts_enabled" ] && [ -f "$MODDIR/Kinetic" ]; then
                 fi
                 [ "$_locked" -eq 1 ] && kinetic_lock_release "$CTS_DIR"
             fi
+            # mode.txt 被删/不可读时重建: 旧逻辑在 m 为空时直接跳过, 文件就永久缺失,
+            # App 侧读不到 mode, 守护也永远按 balance 兜底。
+            [ -r "$MODE_FILE" ] || {
+                printf '%s\n' "$last_good" > "$MODE_FILE.sv.tmp" 2>/dev/null \
+                    && mv -f "$MODE_FILE.sv.tmp" "$MODE_FILE" 2>/dev/null
+            }
             # Validate mode.txt without overriding per-group CPU placement.
-            m=$(cat "$MODE_FILE" 2>/dev/null | tr -d ' \t\r\n')
+            # 与守护/App 保持同一套归一化: 去 UTF-8 BOM、两端空白, 转小写。
+            # 否则用户手写 "Auto" 或记事本保存的 BOM 会被这里判成非法值纠回 balance,
+            # 而守护其实认它 —— 表现为"切到智能 2 秒后又变回均衡"。
+            # 只取第一行 + 两端 trim: 与守护 JsonConfig::LoadConfig 逐字节对齐。
+            # (旧写法用 tr -d 删掉所有空白, 多行会被拼成 "autobalance" 判成非法并"纠回"。)
+            m=$(head -n 1 "$MODE_FILE" 2>/dev/null | tr -d '\357\273\277\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr 'A-Z' 'a-z')
             if [ -n "$m" ]; then
                 if is_base "$m"; then
                     last_good="$m"
                 else
-                    echo "$last_good" > "$MODE_FILE" 2>/dev/null
+                    # 原子替换: 直接 `> mode.txt` 会先截断目标, 守护 inotify 可能读到空文件
+                    # 而按 balance 回退, 与这里的 last_good 短暂不一致(档位抖一拍)。
+                    _tmp="$MODE_FILE.sv.tmp"
+                    if printf '%s\n' "$last_good" > "$_tmp" 2>/dev/null; then
+                        mv -f "$_tmp" "$MODE_FILE" 2>/dev/null
+                    else
+                        rm -f "$_tmp" 2>/dev/null
+                    fi
                     log_msg "mode.txt 非法值 '$m' 已纠回 $last_good"
                     m="$last_good"
                 fi
@@ -205,14 +223,21 @@ if [ -f "$MODDIR/.cts_enabled" ] && [ -f "$MODDIR/Kinetic" ]; then
 
 fi
 
-MODE="$(cat "$KIN_DIR/mode.txt" 2>/dev/null)"
-if [ -z "$MODE" ]; then
-  MODE="$(cat "/sdcard/Android/Kin/mode.txt" 2>/dev/null)"
-fi
-if [ -z "$MODE" ]; then
-  MODE="$(cat "/storage/emulated/0/Android/Kin/mode.txt" 2>/dev/null)"
-fi
-[ -n "$MODE" ] || MODE="balance"
+# 【真机项】开机调 powercfg 前与监督循环同一套归一化：
+# 首行 + 去 UTF-8 BOM/CR + trim + 小写；非法/空 → balance。不改五档集合。
+_norm_boot_mode() {
+  head -n 1 "$1" 2>/dev/null | tr -d '\357\273\277\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr 'A-Z' 'a-z'
+}
+MODE=""
+for _mf in "$KIN_DIR/mode.txt" "/sdcard/Android/Kin/mode.txt" "/storage/emulated/0/Android/Kin/mode.txt"; do
+  [ -r "$_mf" ] || continue
+  MODE="$(_norm_boot_mode "$_mf")"
+  [ -n "$MODE" ] && break
+done
+case "$MODE" in
+  powersave|balance|performance|fast|auto) ;;
+  *) MODE="balance" ;;
+esac
 
 if [ -x /data/powercfg.sh ] || [ -s /data/powercfg.sh ]; then
   sh /data/powercfg.sh "$MODE" 2>/dev/null
@@ -224,7 +249,12 @@ else
   log_msg "未找到可执行的 powercfg.sh"
 fi
 
-settings put system oplus_customize_cta_user_experience 0
+# 通篇检测 #19: 只在用户启用了本模块(而不是一开机就)才关 CTA, 并记录原值供卸载还原。
+if [ -f "$MODDIR/.cts_enabled" ]; then
+  CTA_OLD=$(settings get system oplus_customize_cta_user_experience 2>/dev/null)
+  [ -n "$CTA_OLD" ] && echo "$CTA_OLD" > /sdcard/Android/Kin/.cta_backup 2>/dev/null
+  settings put system oplus_customize_cta_user_experience 0
+fi
 USER_EXP=$(settings get system oplus_customize_cta_user_experience 2>/dev/null)
 if [ "$USER_EXP" = "0" ]; then
     log_msg "用户体验计划已关闭"
@@ -240,5 +270,9 @@ fi
         sleep 30
     done
 ) &
+
+# 性能限制恢复（Scene「可能限制性能的组件」的反向操作）：守护未起时也先跑一次。
+# 脚本幂等：没被破坏时不产生任何副作用；节点只读则安静跳过。
+[ -f "$MODDIR/kin_perf_restore.sh" ] && sh "$MODDIR/kin_perf_restore.sh" --fix >/dev/null 2>&1
 
 log_msg "service.sh 全部完成"

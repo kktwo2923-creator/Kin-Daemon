@@ -295,6 +295,11 @@
             "model_name": "game_heavy",
             "is_game": true,
             "packages": [
+                "com.tencent.tmgp.pubgmhd",
+                "com.tencent.tmgp.sgame",
+                "com.tencent.tmgp.cod",
+                "com.tencent.tmgp.dfm",
+                "com.tencent.tmgp.speedmobile",
                 "com.miHoYo.Yuanshen",
                 "com.miHoYo.ys.mi",
                 "com.miHoYo.hkrpg",
@@ -323,6 +328,9 @@
                 "com.roblox.client",
                 "com.soulgamechst.majsoul",
                 "com.tencent.lolm",
+                "com.tencent.tmgp.cf",
+                "com.tencent.tmgp.codev",
+                "com.tencent.tmgp.nz",
                 "jp.konami.pesam"
             ],
             "freq_min_c0": "1017600",
@@ -356,6 +364,56 @@
             },
             "gov_c3": {
                 "governor": ""
+            }
+        },
+        {
+            "model_name": "game_lite",
+            "is_game": true,
+            "packages": [
+                "com.happyelements.AndroidAnimal",
+                "com.lemon.sjyz",
+                "com.popcap.pvz2cthd",
+                "com.tencent.tmgp.jjds",
+                "com.ywqc.xxnq",
+                "com.netease.dwrg.lite",
+                "com.tencent.tmgp.qz",
+                "com.kiloo.subwaysurf",
+                "com.tencent.gwgo",
+                "com.easygame2022.sheepmatchcn",
+                "com.tencent.tmgp.carrot3dj",
+                "com.qqgame.hlddz",
+                "com.tencent.peng",
+                "com.popcap.pvz2cthdxm",
+                "com.m4399.gamecenter",
+                "com.tencent.tmgp.gnyx",
+                "com.pubg.krmobile",
+                "com.rekoo.pubgm",
+                "com.vng.pubgmobile",
+                "com.riotgames.league.wildrift",
+                "com.netease.sky",
+                "com.tgc.sky.android"
+            ],
+            "freq_min_c0": "787200",
+            "freq_max_c0": "1459200",
+            "freq_min_c1": "960000",
+            "freq_max_c1": "2246400",
+            "gpu_min_mhz": "160",
+            "gpu_max_mhz": "800",
+            "CoreOnline": {
+                "Core0": "1",
+                "Core1": "1",
+                "Core2": "1",
+                "Core3": "1",
+                "Core4": "1",
+                "Core5": "1",
+                "Core6": "1",
+                "Core7": "0"
+            },
+            "gov_c0": {
+                "governor": "walt"
+            },
+            "gov_c1": {
+                "governor": "walt"
             }
         },
         {

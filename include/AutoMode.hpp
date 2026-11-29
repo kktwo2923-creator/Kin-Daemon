@@ -21,6 +21,7 @@
 #include "Config.hpp"
 #include "Logger.hpp"
 #include "Soc.hpp"
+#include "ScreenState.hpp"
 #include "PolicyStatus.hpp"
 #include "BatteryPolicy.hpp"
 #include "ThermalStatus.hpp"
@@ -28,34 +29,23 @@
 #include "CpuTempGuard.hpp"
 #include "BatteryCurrent.hpp"
 #include "SmartLearning.hpp"
+#include "ChargeAware.hpp"
 #include <atomic>
 #include <mutex>
 #include <cerrno>
 #include <string>
 #include <utility>
 #include <cstdio>
+#include <dirent.h>
 #include <cstring>
 #include <cstdlib>
 #include <cctype>
 #include <ctime>
-#include <string_view>
 #include <time.h>      // clock_gettime / CLOCK_MONOTONIC (POSIX)
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
-
-namespace kin {
-
-inline constexpr long kManualStatusBucketSec = 3;
-
-// 前台包名没变时只刷新非 auto 状态帧。这里没有 enter/apply 入口,
-// 调用方即使传入带那些方法的对象, 也不会重新进风驰或重下画像。
-template <class Hooks>
-inline void onUnchangedForeground(Hooks& hooks) {
-    hooks.publish();
-}
-
-}  // namespace kin
+#include <sys/xattr.h>
 
 class AutoModeCtl {
 public:
@@ -89,7 +79,7 @@ public:
 
     explicit AutoModeCtl(Logger& lg) : logger_(lg) {}
 
-    // 供 AutoFas 复用缓存 fd 读 measured_fps(专用 slot 16, 单 pread, 无 open/close)。
+    // 供内部复用缓存 fd 读 measured_fps(专用 slot 16, 单 pread, 无 open/close)。
     ssize_t fasPread(const char* path, char* buf, size_t cap) { return preadFd(16, path, buf, cap); }
 
     // 调度每 tick 注入当前前台包名(供 App 发热学习 / 凉爽游戏提前介入)。空/null=无。
@@ -377,96 +367,69 @@ public:
         return base;
     }
 
-    // FSM 模式下的实时状态(含 FSM 状态名与本 tick 频率上限)。
-    // 仅在 armAutoStatus() 之后生效; 离开 auto 后 writeInactiveStatus 落一帧即停, 这里直接丢弃。
-    // 非 auto 的前台帧走 writeManualForeground, 不从这里恢复 1Hz 采样。
-    // cpu_max_little / cpu_max_big 的单位是 MHz(调度侧 kHz/1000), 不是 kHz。
+    // FSM 模式下的实时状态(含 FSM 状态名与本 tick 频率上限)
     void writeFsmStatus(const Metrics& m, int alpha, const char* fsmState, int maxL, int maxB,
                         const kin::PolicyDecision& decision, bool fasEngaged, bool romManaged) {
-        publishAutoStatus(m, alpha, fsmState && fsmState[0] ? fsmState : "?", maxL, maxB,
-                          decision, fasEngaged, romManaged, "fsm", "steady", true);
-    }
-
-    // 进入(或仍处于) auto: 恢复 writeFsmStatus。重复调用(配置热重载)不清掉节流。
-    void armAutoStatus() {
-        std::lock_guard<std::recursive_mutex> lk(mtx_);
-        const bool resume = !autoStatusLive_;
-        autoStatusLive_ = true;
-        inactiveStatusWritten_ = false;
-        manualStatusSig_.clear();
-        if (!resume) return;
-        // 重新进入时下一拍立即写, 不受离开前那一帧的 1Hz 节流拖住。
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        const long nowMs = ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
-        lastFsmStatusMs_ = nowMs - kStatusMinIntervalMs;
-    }
-
-    // 离开 auto 的唯一失效帧: resolved=<非 auto 档>, fsm=INACTIVE, 刷新 batt/cur_ma/temp/timestamp。
-    // 频率上限写 -1(没有生效中的 FSM cap)。绕过 1Hz 节流, 保证紧挨着上一帧 live 也能落地。
-    // 同一段非 auto 期间再调用(含 writeFsmStatus)不再改文件。
-    void writeInactiveStatus(const Metrics& m, const char* mode) {
-        char resolved[40];
-        sanitizeResolvedMode(mode, resolved, sizeof(resolved));
-        kin::PolicyDecision inactive;
-        publishAutoStatus(m, -1, "INACTIVE", -1, -1, inactive, false, false,
-                          resolved, "inactive", false);
-    }
-
-    // 非 auto 的前台帧。不打开 1Hz, 也不清掉 writeInactiveStatus 的闩。
-    // auto 实时采样期间直接丢弃。同一组 mode/fg_pkg/profile/policy_reason/oiface/batt/cur_ma/temp
-    // 再加 3 秒时间桶不重复写: 前台不变时评估线程仍会来刷新。非 auto 空闲拍是 4s,
-    // 大于 3s, 所以每一拍都会落到新桶, 相邻帧间隔就是这一拍, 不超过 7s。
-    // FSM 数值和频率字段保持 PR#2 的 -1。batt/cur_ma/temp 写调用方刚采样的实时值, 传感器未知时才是 -1。
-    // 契约键: fsm=INACTIVE, mode, fg_pkg, profile, policy_reason, oiface=0/1。
-    // 另外保留 resolved=<与 mode 相同的 token>, 供仍在读 resolved 的一侧使用。policy_reason 只写一次。
-    // nowSec < 0 时用当前时间。测试传入固定秒, 以便不睡眠就能跨过 3 秒桶。
-    void writeManualForeground(const char* mode, const char* fgPkg, const char* profile,
-                               const char* policyReason, int oiface,
-                               int batt, int curMa, int temp, long nowSec = -1) {
-        std::lock_guard<std::recursive_mutex> lk(mtx_);
-        if (autoStatusLive_) return;
-        if (nowSec < 0) nowSec = static_cast<long>(time(nullptr));
-        const long bucket = nowSec / kin::kManualStatusBucketSec;
-        char modeTok[40];
-        char pkgTok[224];
-        char profTok[40];
-        char reasonTok[40];
-        sanitizeResolvedMode(mode, modeTok, sizeof(modeTok));
-        sanitizePkgToken(fgPkg, pkgTok, sizeof(pkgTok));
-        sanitizeStatusToken(profile, profTok, sizeof(profTok), true);
-        sanitizeStatusToken(policyReason, reasonTok, sizeof(reasonTok), false);
-        const int oi = (oiface == 1) ? 1 : 0;
-        const std::string sig = std::string(modeTok) + "\n" + pkgTok + "\n" + profTok + "\n" +
-                                 reasonTok + "\n" + (oi ? "1" : "0") + "\n" +
-                                 std::to_string(batt) + "\n" + std::to_string(curMa) + "\n" +
-                                 std::to_string(temp) + "\n" + std::to_string(bucket);
-        if (manualStatusSig_ == sig) return;
-        manualStatusSig_ = sig;
-        std::string status;
-        status.reserve(640);
-        status += "resolved=";
-        status += modeTok;
-        status += "\nmode=";
-        status += modeTok;
-        status += "\nfsm=INACTIVE\nfg_pkg=";
-        status += pkgTok;
-        status += "\nprofile=";
-        status += profTok;
-        status += "\npolicy_reason=";
-        status += reasonTok;
-        status += "\noiface=";
-        status += oi ? "1" : "0";
-        status += "\nalpha=-1\ncpu_max_little=-1\ncpu_max_big=-1\n";
-        status += "batt=" + std::to_string(batt) + "\n";
-        status += "cur_ma=" + std::to_string(curMa) + "\n";
-        status += "temp=" + std::to_string(temp) + "\n";
-        status += "schema_version=2\nseq=";
-        status += std::to_string(++fsmStatusSeq_);
-        status += "\ntimestamp=";
-        status += std::to_string(nowSec);
-        status += "\nowner=kin_daemon\nreason=manual_foreground\nevent=foreground\n";
-        writeFile(statusPath_.c_str(), status.c_str(), status.size());
+        // 状态文件仅供 App 显示(App ~1Hz 轮询)。FAS/游戏档 tick 可达 ~4Hz, 每次都 open+write+close
+        // /sdcard(FUSE/sdcardfs)开销大且白白唤醒 → 限到 ~1Hz 写, 与读端节奏对齐。
+        {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            const long nowMs = ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+            if (nowMs - lastFsmStatusMs_ < 950) return;
+            lastFsmStatusMs_ = nowMs;
+        }
+        char buf[832];
+        const int bucket = clampi(m.bucket, 0, 11);
+        int n = snprintf(buf, sizeof(buf),
+            "resolved=fsm\nfsm=%s\nbucket=%d\ndaypart=%d\nalpha=%d\nalpha_raw=%d\nconf=%d\n"
+            "cpu_max_little=%d\ncpu_max_big=%d\ntemp=%d\nbatt=%d\ngpu=%d\nload1=%.2f\n"
+            "cpu_busy=%d\ncur_ma=%d\npower_w=%d\ncharging=%d\nscreen=%d\nlowbat=%d\n"
+            "night_sleep=%d\nnight_wake=%d\nnight_samples=%d\n"
+            "headroom=%d\nheadroom_valid=%d\nsoft_clamp=%d\nhard_clamp=%d\nvendor_clamp=%d\nvendor_clamp_1h=%d\n"
+            "anticlamp_attack=%d\nanticlamp_attack_total=%ld\n"
+            "explore=%d\nbase_cost=%d\nconsistency=%d\n",
+            fsmState ? fsmState : "?", bucket, m.daypart, alpha,
+            alphaRaw_[bucket],
+            Config::AutoMode::last_conf.load(), maxL, maxB,
+            m.tempC, m.battPct, m.gpuPct, m.load1,
+            m.cpuBusy, m.currentMa, m.powerW, m.charging ? 1 : 0, m.screenOn, batteryPolicy_.engaged() ? 1 : 0,
+            nightSleepMin_, nightWakeMin_, nightSamples_,
+            m.headroom, m.headroomValid, m.softClamp, m.hardClamp, m.vendorClamp, clamp1hCount_,
+            0, 0L, // Legacy attack telemetry: vendor caps are read-only.
+            explDir_, baseCostMa_[bucket],
+            (dtSamples_[bucket] >= 3 ? consistencyX1000(bucket) : 1000));
+        if (n > 0 && (size_t)n < sizeof(buf)) {
+            // 这些字段使用固定枚举值，避免把未经校验的外部文本带入状态协议。
+            std::string status(buf, (size_t)n);
+            status += "schema_version=2\n";
+            status += "seq=" + std::to_string(++fsmStatusSeq_) + "\n";
+            status += "timestamp=" + std::to_string((long long)time(nullptr)) + "\n";
+            status += "owner=kin_daemon\nreason=smart_policy\nevent=steady\n";
+            status += "foreground_package=" + curAppName_ + "\n";
+            status += "foreground_category=" + std::to_string(curAppCategory_) + "\n";
+            status += "foreground_source=" + curFgSource_ + "\n";
+            // 当前实际绑定的画像名(通篇检测 #15): App 之前只能看到"跟随全局",
+            // 因为协议里有 profile 字段但守护从不写。auto 独占时不套画像 → 留空。
+            {
+                const int midx = Config::AppProfile::currentMatch.load();
+                if (midx >= 0 && midx < Config::AppProfile::MAX_MODELS &&
+                    !Config::AppProfile::Models[midx].modelName.empty()) {
+                    status += std::string("profile=") + Config::AppProfile::Models[midx].modelName.c_str() + "\n";
+                }
+            }
+            status += kin::policyStatusFields(decision, fasEngaged, romManaged,
+                                               utilsLastWriteStatus_, "fsm_cpu_batch",
+                                               utilsLastWriteNodes_, utilsLastWriteFailedNodes_);
+            status += "battery_state=";
+            status += batteryPolicy_.state(m.battPct, m.charging,
+                Config::AutoMode::auto_battery_enable, Config::AutoMode::crit_batt);
+            status += "\nthermal_state=";
+            status += kin::thermalStatus(thermalDecisionC(m), m.skinC, m.headroom,
+                                         m.headroomValid, m.hardClamp);
+            status += "\n";
+            writeAppOwnedFile(kStatusPath, status.c_str(), status.size());
+        }
     }
 
     // 启动时输出只读能力摘要，供 App 区分设备不支持与运行时失败。
@@ -503,7 +466,7 @@ public:
             if (access(*p, R_OK) == 0) { fpsExists = true; break; }
         }
         out += "fas_measured_fps_exists=" + std::string(fpsExists ? "1\n" : "0\n");
-        writeFile(kCapabilitiesPath, out.c_str(), out.size());
+        writeAppOwnedFile(kCapabilitiesPath, out.c_str(), out.size());
     }
 
     // 屏幕亮/灭状态(复用 slot 15 的缓存 fd 读背光节点): 1=亮 0=灭 -1=未知。
@@ -512,6 +475,88 @@ public:
     int screenState() {
         std::lock_guard<std::recursive_mutex> lk(mtx_);
         return readScreenOn();
+    }
+
+    // ── 息屏"是否还有后台在干活"的探测 ──
+    // 用途: 息屏时决定监控推流是降频(5s)还是暂停(0)。两路都是纯文件读, 无 fork/exec。
+    // 1) 音频: /proc/asound/card*/pcm*/sub*/status 里出现 RUNNING
+    // 2) 网络: /proc/net/dev 的累计字节是否还在涨(阈值 32KB/s)
+    // 读不到 /proc/asound 的机型返回 false(当作没有音频), 与守护既有策略一致。
+    bool audioPlaying() {
+        std::lock_guard<std::recursive_mutex> lk(mtx_);
+        const long now = (long)time(nullptr);
+        if (audioChkSec_ != 0 && now - audioChkSec_ < 8) return audioOn_;   // 8s 节流
+        audioChkSec_ = now;
+        audioOn_ = scanAudioRunning();
+        return audioOn_;
+    }
+
+    bool networkBusy() {
+        std::lock_guard<std::recursive_mutex> lk(mtx_);
+        FILE* f = fopen("/proc/net/dev", "r");
+        if (!f) return false;
+        char line[256];
+        long long rx = 0, tx = 0;
+        int row = 0;
+        while (fgets(line, sizeof(line), f)) {
+            if (++row <= 2) continue;                       // 两行表头
+            char* colon = strchr(line, ':');
+            if (!colon) continue;
+            long long a = 0, b = 0;
+            if (sscanf(colon + 1, "%lld %*d %*d %*d %*d %*d %*d %*d %lld", &a, &b) == 2) {
+                rx += a; tx += b;
+            }
+        }
+        fclose(f);
+        const long now = (long)time(nullptr);
+        bool busy = false;
+        if (netChkSec_ != 0 && now > netChkSec_) {
+            const long dt = now - netChkSec_;
+            const long long delta = (rx - netRx_) + (tx - netTx_);
+            busy = dt > 0 && (delta / dt) > (32 * 1024);    // >32KB/s 视为在下载/传输
+        }
+        netRx_ = rx; netTx_ = tx; netChkSec_ = now;
+        return busy;
+    }
+
+    // 扫 /proc/asound 找 state=RUNNING 的 PCM 子设备。深度只有三层, 几个 opendir。
+    static bool scanAudioRunning() {
+        DIR* d = opendir("/proc/asound");
+        if (!d) return false;
+        bool playing = false;
+        struct dirent* e;
+        while (!playing && (e = readdir(d)) != nullptr) {
+            if (strncmp(e->d_name, "card", 4) != 0) continue;
+            char base[160];
+            snprintf(base, sizeof(base), "/proc/asound/%s", e->d_name);
+            DIR* cd = opendir(base);
+            if (!cd) continue;
+            struct dirent* ce;
+            while (!playing && (ce = readdir(cd)) != nullptr) {
+                if (strncmp(ce->d_name, "pcm", 3) != 0) continue;
+                char pcm[224];
+                snprintf(pcm, sizeof(pcm), "%s/%s", base, ce->d_name);
+                DIR* pd = opendir(pcm);
+                if (!pd) continue;
+                struct dirent* pe;
+                while (!playing && (pe = readdir(pd)) != nullptr) {
+                    if (strncmp(pe->d_name, "sub", 3) != 0) continue;
+                    char st[288];
+                    snprintf(st, sizeof(st), "%s/%s/status", pcm, pe->d_name);
+                    FILE* f = fopen(st, "r");
+                    if (!f) continue;
+                    char l[96];
+                    while (fgets(l, sizeof(l), f)) {
+                        if (strstr(l, "RUNNING")) { playing = true; break; }
+                    }
+                    fclose(f);
+                }
+                closedir(pd);
+            }
+            closedir(cd);
+        }
+        closedir(d);
+        return playing;
     }
 
     // 查询当前是否处于夜间安静窗口(inNight): 供 scheduler 的 Quiet Night(ASB V61)停 tick 用。
@@ -538,10 +583,8 @@ private:
     static constexpr const char* kStateDir   = "/sdcard/Android/Kin/.kin";
     static constexpr const char* kStatePath  = "/sdcard/Android/Kin/.kin/auto_state.txt";
     static constexpr const char* kAiDir      = "/sdcard/Android/Kin/AI";
-    static constexpr const char* kStatusPath = "/sdcard/Android/Kin/AI/auto_status.txt";   // App 读, 收进 AI/
-    std::string statusPath_ = kStatusPath;   // 生产路径; 主机回归测试可改到临时文件
-    friend struct AutoModeStatusTest;
-    static constexpr const char* kCapabilitiesPath = "/sdcard/Android/Kin/AI/capabilities.txt";
+    static constexpr const char* kStatusPath = "/data/media/0/Android/Kin/AI/auto_status.txt";   // v1.2: App 读, media 路径
+    static constexpr const char* kCapabilitiesPath = "/data/media/0/Android/Kin/AI/capabilities.txt"; // v1.2: media 路径
     static constexpr const char* kAppheatPath = "/sdcard/Android/Kin/.kin/auto_appheat.txt";
     static constexpr const char* kNightPath   = "/sdcard/Android/Kin/.kin/auto_night.txt";
     static constexpr const char* kPowerLogPath = "/sdcard/Android/Kin/AI/power_log.txt";
@@ -574,10 +617,8 @@ private:
     static constexpr int APPHEAT_MAX        = 100;
     static constexpr int APPHEAT_LEARN_SLOPE= 6000; // 斜率≥6000 m℃/min 且升温→记该 App 一笔
     static constexpr int APPHEAT_DECAY_DAY  = 1;
-    // 充电感知(asb_smart_apply_charge_aware): 电池温度 deci-℃, 充电功率 W
-    static constexpr int CHG_HOT_DC   = 415, CHG_WARN_DC = 390, CHG_SUPER_WARN_BIAS = 10;
-    static constexpr int CHG_COOL_ALPHA = 850, CHG_HOT_ALPHA = 800, CHG_ASSIST_MAX = 450;
-    static constexpr int CHG_FAST_W = 12, CHG_SUPER_W = 33;
+    // 充电感知的阈值/目标 alpha 已抽到 ChargeAware.hpp(纯函数, 可 host 单测);
+    // 这里只保留"读电池温度/功率"的 IO 与调用。
     // 夜间时段自学(asb_governor.c night_window): 学你实际睡/醒分钟数(EWMA 1/4, 跨零点环绕)
     static constexpr long NIGHT_ONSET_HOLD_S = 3600;       // 傍晚息屏持续≥1h 记为入睡
     static constexpr long NIGHT_MIN_SLEEP_S  = 3 * 3600;   // 累计黑屏≥3h 后的亮屏才算起床
@@ -1032,13 +1073,12 @@ private:
         if (!m.charging) return alpha;
         const int battDc = readBatteryTempDc();
         if (battDc <= 0) return alpha;
-        int warn = CHG_WARN_DC;
-        if (chargePowerW(m.currentMa) >= CHG_SUPER_W) warn -= CHG_SUPER_WARN_BIAS;
-        if (battDc >= CHG_HOT_DC)   return maxi(alpha, CHG_HOT_ALPHA);   // 充电+电池烫 → 护温
-        if (m.screenOn == 0)        return maxi(alpha, CHG_COOL_ALPHA);  // 充电+息屏 → 满速充
-        if (battDc < warn && !nightOv && !lowbatOv && !vetoFlag)
-            return mini(alpha, CHG_ASSIST_MAX);                          // 充电+亮屏+凉 → 朝均衡(封顶)
-        return alpha;
+        // 决策本体在 ChargeAware.hpp(纯函数): 默认行为与旧实现逐位一致;
+        // charge_lean="saver" 时跳过"充电+亮屏+凉 → 压到 450"那一条, 其余安全分支不变。
+        return kin::chargeAwareAlpha(alpha, true, m.screenOn, battDc,
+                                     chargePowerW(m.currentMa),
+                                     Config::AutoMode::charge_lean.c_str(),
+                                     nightOv, lowbatOv, vetoFlag);
     }
     int chargePowerW(int ma) {
         if (ma <= 0) return 0;
@@ -1337,10 +1377,11 @@ private:
     // 节点消失/读失败即关闭该 slot 下次重开(热插拔/路径变动安全)。slot 固定分配, 见各读取函数。
     bool fdInit_ = false;
     long lastFsmStatusMs_ = 0;   // writeFsmStatus ~1Hz 写节流的上次写入时刻(CLOCK_MONOTONIC ms)
-    static constexpr long kStatusMinIntervalMs = 950;
-    bool autoStatusLive_ = false;          // true: 允许写 resolved=fsm 的实时帧
-    bool inactiveStatusWritten_ = false;   // 本段非 auto 已写过唯一失效帧
-    std::string manualStatusSig_;          // 非 auto 前台帧去重; 进入 auto 时清空
+    // 息屏后台活动探测(见 audioPlaying/networkBusy)
+    bool audioOn_ = false;
+    long audioChkSec_ = 0;
+    long netChkSec_ = 0;
+    long long netRx_ = 0, netTx_ = 0;
     unsigned long fsmStatusSeq_ = 0;
     std::string curAppName_;
     std::string curFgSource_ = "unknown";
@@ -1349,7 +1390,16 @@ private:
     int  cachedFd_[kFdSlots];
     const char* gpuPath_ = nullptr;
     const char* curPath_ = nullptr;
-    const char* screenPath_ = nullptr;
+    // 折叠屏多面板: 内外屏各一个 backlight 设备, 必须分别读再汇总(见 ScreenState.hpp)。
+    static constexpr int kMaxScreenPanels = 4;
+    struct ScreenPanel {
+        char brightness[128] = {0};
+        char blPower[128] = {0};
+        bool hasBlPower = false;
+    };
+    ScreenPanel screenPanels_[kMaxScreenPanels];
+    int screenPanelCount_ = -1;   // -1=未探测; 0=无可用面板
+    const char* screenPath_ = nullptr;   // 兼容旧引用(不再用于判定)
 
     // ── 厂商压频 / headroom(移植 ASB metrics_read_thermal 的 msm_performance 读取 + 死信号检测) ──
     // headroom% = 厂商内核强制的 CPU 最大频(policy0) / 本机硬件最大频。<100 即厂商在压频。
@@ -1448,151 +1498,321 @@ private:
         ok = (n > 0);
         return ok ? strtol(b, nullptr, 10) : 0;
     }
-    // mode 只允许短 token。auto/fsm/空/含空白或换行一律写成 unknown, 避免失效帧被伪装成仍在 auto。
-    static void sanitizeResolvedMode(const char* mode, char* out, size_t cap) {
-        if (cap == 0) return;
-        out[0] = '\0';
-        if (!mode || !mode[0]) {
-            snprintf(out, cap, "unknown");
+
+    // AI 目录原子写共用一把锁（writeAppOwnedFile 与 writeFile 同地址）。
+    static std::mutex& aiWriteMtx() {
+        static std::mutex m;
+        return m;
+    }
+
+    // P0 Ace5 v1.2: 仅 auto_status / capabilities；media 路径写盘；tmp 预置元数据后 fstat/stat 校验再 rename。
+    // 通用 writeFile 保持无 chown。uid 每次解析，失败可观测并可降级 root:1023。
+    bool resolveKinUid(uid_t& outUid, std::string& err) {
+        outUid = 0;
+        err.clear();
+        struct stat st{};
+        if (stat("/data/data/com.ktwo.kin", &st) == 0) {
+            outUid = st.st_uid;
+            return true;
+        }
+        const int statErrno = errno;
+        FILE* fp = fopen("/data/system/packages.list", "r");
+        if (!fp) {
+            const int openErrno = errno;
+            err = "stat(/data/data/com.ktwo.kin) errno=" + std::to_string(statErrno)
+                + "; fopen(packages.list) errno=" + std::to_string(openErrno);
+            return false;
+        }
+        char line[512];
+        bool found = false;
+        while (fgets(line, sizeof(line), fp)) {
+            // packages.list: "com.ktwo.kin <uid> ..."
+            static const char kPkg[] = "com.ktwo.kin ";
+            if (strncmp(line, kPkg, sizeof(kPkg) - 1) != 0) continue;
+            unsigned long uid = 0;
+            if (sscanf(line + sizeof(kPkg) - 1, "%lu", &uid) == 1) {
+                outUid = static_cast<uid_t>(uid);
+                found = true;
+                break;
+            }
+        }
+        fclose(fp);
+        if (!found) {
+            err = "stat(/data/data/com.ktwo.kin) errno=" + std::to_string(statErrno)
+                + "; packages.list 无 com.ktwo.kin 行";
+            return false;
+        }
+        return true;
+    }
+
+    // P0 Ace5 AC-O2: media 写成功后镜像 auto_status/capabilities → App 私有 kin_ai/（app_data_file）。
+    // 镜像失败只打 Error，不回滚已成功的 media（O1 不受损）。
+    void mirrorAppOwnedToKinAi(const char* mediaPath, const char* data, size_t len, uid_t kinUid) {
+        if (!mediaPath || !data || len == 0) return;
+
+        const char* base = strrchr(mediaPath, '/');
+        base = base ? base + 1 : mediaPath;
+        if (strcmp(base, "auto_status.txt") != 0 &&
+            strcmp(base, "capabilities.txt") != 0) {
             return;
         }
-        size_t n = 0;
-        for (const char* p = mode; *p; ++p) {
-            const unsigned char c = (unsigned char)*p;
-            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                            (c >= '0' && c <= '9') || c == '_' || c == '-';
-            if (!ok || n >= 32 || n + 1 >= cap) {
-                snprintf(out, cap, "unknown");
-                return;
-            }
-            out[n++] = (char)c;
-        }
-        out[n] = '\0';
-        if (std::strcmp(out, "auto") == 0 || std::strcmp(out, "fsm") == 0)
-            snprintf(out, cap, "unknown");
-    }
-
-    // 包名只允许 [A-Za-z0-9._]。任何其它字符整段丢弃, 避免把壳元字符写进状态文件。
-    static void sanitizePkgToken(const char* in, char* out, size_t cap) {
-        if (cap == 0) return;
-        out[0] = '\0';
-        if (!in || !in[0]) return;
-        size_t n = 0;
-        for (const char* p = in; *p; ++p) {
-            const unsigned char c = static_cast<unsigned char>(*p);
-            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                            (c >= '0' && c <= '9') || c == '_' || c == '.';
-            if (!ok || n >= 200 || n + 1 >= cap) {
-                out[0] = '\0';
-                return;
-            }
-            out[n++] = static_cast<char>(c);
-        }
-        out[n] = '\0';
-    }
-
-    // 画像名 / policy_reason。allowEmpty 为真时空串保持为空(跟随全局); 非法字符写成 unknown。
-    static void sanitizeStatusToken(const char* in, char* out, size_t cap, bool allowEmpty) {
-        if (cap == 0) return;
-        out[0] = '\0';
-        if (!in || !in[0]) {
-            if (!allowEmpty) snprintf(out, cap, "unknown");
+        if (kinUid == 0) {
+            logger_.Error("mirrorAppOwnedToKinAi %s: kinUid=0，跳过 %s 镜像", mediaPath, base);
             return;
         }
-        size_t n = 0;
-        for (const char* p = in; *p; ++p) {
-            const unsigned char c = static_cast<unsigned char>(*p);
-            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                            (c >= '0' && c <= '9') || c == '_' || c == '-';
-            if (!ok || n >= 32 || n + 1 >= cap) {
-                if (allowEmpty) out[0] = '\0';
-                else snprintf(out, cap, "unknown");
-                return;
-            }
-            out[n++] = static_cast<char>(c);
+
+        static const char kFilesDir[] = "/data/data/com.ktwo.kin/files";
+        static const char kKinAiDir[] = "/data/data/com.ktwo.kin/files/kin_ai";
+        static std::atomic<unsigned long> mirrorSeq{0};
+
+        if (mkdir(kKinAiDir, 0700) != 0 && errno != EEXIST) {
+            logger_.Error("mirrorAppOwnedToKinAi %s: mkdir(%s) errno=%d，中止镜像",
+                          mediaPath, kKinAiDir, errno);
+            return;
         }
-        out[n] = '\0';
+        if (chown(kKinAiDir, kinUid, static_cast<gid_t>(kinUid)) != 0) {
+            logger_.Error("mirrorAppOwnedToKinAi %s: chown(%s, Kin:Kin) errno=%d，中止镜像",
+                          mediaPath, kKinAiDir, errno);
+            return;
+        }
+        // 规格 P0.3：从 files/ 读 security.selinux，再显式套到目录/文件。
+        // 机上 toybox chcon 无 --reference；用 getxattr + setxattr，失败再 chcon 'CTX' PATH。
+        char appCtx[256];
+        const ssize_t appCtxLen = getxattr(kFilesDir, "security.selinux", appCtx, sizeof(appCtx) - 1);
+        if (appCtxLen <= 0) {
+            logger_.Error("mirrorAppOwnedToKinAi %s: getxattr(%s, security.selinux) errno=%d，中止镜像",
+                          mediaPath, kFilesDir, errno);
+            return;
+        }
+        appCtx[appCtxLen] = '\0';
+        auto applyAppDataCon = [&](const char* target) -> bool {
+            if (setxattr(target, "security.selinux", appCtx, static_cast<size_t>(appCtxLen), 0) == 0) {
+                return true;
+            }
+            const int sxErr = errno;
+            // 旧实现在 setxattr 失败后回退 system("chcon …"): /sdcard 上这个调用几乎必然失败,
+            // 于是每秒写状态时都会 fork 一两次 shell(通篇检测 #9)。镜像只是给 App 留一份副本,
+            // 拿不到 SELinux 上下文就跳过镜像本身, 不影响状态文件主路径。
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                logger_.Warn("mirrorAppOwnedToKinAi %s: setxattr(%s) errno=%d, 跳过 SELinux 镜像(不再 fork chcon)",
+                             mediaPath, target, sxErr);
+            }
+            return false;
+        };
+        if (!applyAppDataCon(kKinAiDir)) {
+            return;
+        }
+
+        char finalBuf[320];
+        snprintf(finalBuf, sizeof(finalBuf), "%s/%s", kKinAiDir, base);
+        char tmpBuf[384];
+        snprintf(tmpBuf, sizeof(tmpBuf), "%s.tmp.%ld.%lu", finalBuf, (long)getpid(), ++mirrorSeq);
+
+        int fd = open(tmpBuf, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            logger_.Error("mirrorAppOwnedToKinAi %s: open(tmp) errno=%d，中止镜像", mediaPath, errno);
+            return;
+        }
+
+        size_t off = 0;
+        while (off < len) {
+            ssize_t w = write(fd, data + off, len - off);
+            if (w > 0) { off += static_cast<size_t>(w); continue; }
+            if (w < 0 && errno == EINTR) continue;
+            const int e = errno;
+            close(fd);
+            unlink(tmpBuf);
+            logger_.Error("mirrorAppOwnedToKinAi %s: write(tmp) errno=%d，中止镜像", mediaPath, e);
+            return;
+        }
+        if (fsync(fd) != 0) {
+            const int e = errno;
+            close(fd);
+            unlink(tmpBuf);
+            logger_.Error("mirrorAppOwnedToKinAi %s: fsync(tmp) errno=%d，中止镜像", mediaPath, e);
+            return;
+        }
+        close(fd);
+
+        if (chown(tmpBuf, kinUid, static_cast<gid_t>(kinUid)) != 0) {
+            const int e = errno;
+            unlink(tmpBuf);
+            logger_.Error("mirrorAppOwnedToKinAi %s: chown(tmp, Kin:Kin) errno=%d，中止镜像", mediaPath, e);
+            return;
+        }
+        if (chmod(tmpBuf, 0600) != 0) {
+            const int e = errno;
+            unlink(tmpBuf);
+            logger_.Error("mirrorAppOwnedToKinAi %s: chmod(tmp, 0600) errno=%d，中止镜像", mediaPath, e);
+            return;
+        }
+
+        if (!applyAppDataCon(tmpBuf)) {
+            unlink(tmpBuf);
+            return;
+        }
+
+        struct stat st {};
+        if (stat(tmpBuf, &st) != 0) {
+            const int e = errno;
+            unlink(tmpBuf);
+            logger_.Error("mirrorAppOwnedToKinAi %s: stat(tmp) 校验失败 errno=%d，中止镜像", mediaPath, e);
+            return;
+        }
+        const unsigned int actualMode = static_cast<unsigned int>(st.st_mode & 0777);
+        if (st.st_uid != kinUid || actualMode != 0600u) {
+            unlink(tmpBuf);
+            logger_.Error("mirrorAppOwnedToKinAi %s: tmp 元数据校验不符，期望 uid=%lu mode=0600，实际 uid=%lu mode=%03o，中止镜像",
+                          mediaPath, (unsigned long)kinUid, (unsigned long)st.st_uid, actualMode);
+            return;
+        }
+
+        if (rename(tmpBuf, finalBuf) != 0) {
+            const int e = errno;
+            unlink(tmpBuf);
+            logger_.Error("mirrorAppOwnedToKinAi %s: rename 到 %s 失败 errno=%d，media 文件保持不变",
+                          mediaPath, finalBuf, e);
+        }
     }
 
-    // liveFrame=true: auto 实时帧, 受 1Hz 节流且在非 auto 时丢弃。
-    // liveFrame=false: 离开 auto 的失效帧, 绕过节流, 本段非 auto 只写一次。
-    // 两路共用 mtx_, 避免切模式与在途 tick 互相覆盖。
-    void publishAutoStatus(const Metrics& m, int alpha, const char* fsmState, int maxL, int maxB,
-                           const kin::PolicyDecision& decision, bool fasEngaged, bool romManaged,
-                           const char* resolved, const char* event, bool liveFrame) {
-        std::lock_guard<std::recursive_mutex> lk(mtx_);
-        ensureInit();
-        if (liveFrame) {
-            if (!autoStatusLive_) return;
-            // 状态文件仅供 App 显示(App ~1Hz 轮询)。FAS/游戏档 tick 可达 ~4Hz, 每次都 open+write+close
-            // /sdcard(FUSE/sdcardfs)开销大且白白唤醒 → 限到 ~1Hz 写, 与读端节奏对齐。
-            struct timespec ts;
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            const long nowMs = ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
-            if (lastFsmStatusMs_ != 0 && nowMs - lastFsmStatusMs_ < kStatusMinIntervalMs) return;
-            lastFsmStatusMs_ = nowMs;
-        } else {
-            autoStatusLive_ = false;
-            if (inactiveStatusWritten_) return;
-            inactiveStatusWritten_ = true;
+    // P0 Ace5 v1.2 + AC-O2: 仅 auto_status / capabilities；media 主写保持；成功 rename 后镜像到 kin_ai/。
+    // 通用 writeFile 保持无 chown、无镜像。uid 每次解析，失败可观测并可降级 root:1023。
+    void writeAppOwnedFile(const char* path, const char* data, size_t len) {
+        if (!path || !data || len == 0) return;
+        // 与 writeFile 共用 aiWriteMtx()（同一 static 地址）。
+        static std::atomic<unsigned long> writeSeq{0};
+        std::lock_guard<std::mutex> lock(aiWriteMtx());
+
+        uid_t kinUid = 0;
+        std::string resolveErr;
+        const bool uidOk = resolveKinUid(kinUid, resolveErr);
+        if (!uidOk) {
+            logger_.Warn("writeAppOwnedFile %s: 解析 com.ktwo.kin uid 失败: %s", path, resolveErr.c_str());
         }
-        char buf[832];
-        const int bucket = clampi(m.bucket, 0, 11);
-        // cpu_max_* 单位是 MHz。失效帧写 -1, 表示当前没有 FSM 目标上限。
-        int n = snprintf(buf, sizeof(buf),
-            "resolved=%s\nfsm=%s\nbucket=%d\ndaypart=%d\nalpha=%d\nalpha_raw=%d\nconf=%d\n"
-            "cpu_max_little=%d\ncpu_max_big=%d\ntemp=%d\nbatt=%d\ngpu=%d\nload1=%.2f\n"
-            "cpu_busy=%d\ncur_ma=%d\npower_w=%d\ncharging=%d\nscreen=%d\nlowbat=%d\n"
-            "night_sleep=%d\nnight_wake=%d\nnight_samples=%d\n"
-            "headroom=%d\nheadroom_valid=%d\nsoft_clamp=%d\nhard_clamp=%d\nvendor_clamp=%d\nvendor_clamp_1h=%d\n"
-            "anticlamp_attack=%d\nanticlamp_attack_total=%ld\n"
-            "explore=%d\nbase_cost=%d\nconsistency=%d\n",
-            resolved ? resolved : "unknown", fsmState ? fsmState : "?", bucket, m.daypart, alpha,
-            alphaRaw_[bucket],
-            Config::AutoMode::last_conf.load(), maxL, maxB,
-            m.tempC, m.battPct, m.gpuPct, m.load1,
-            m.cpuBusy, m.currentMa, m.powerW, m.charging ? 1 : 0, m.screenOn, batteryPolicy_.engaged() ? 1 : 0,
-            nightSleepMin_, nightWakeMin_, nightSamples_,
-            m.headroom, m.headroomValid, m.softClamp, m.hardClamp, m.vendorClamp, clamp1hCount_,
-            0, 0L, // Legacy attack telemetry: vendor caps are read-only.
-            explDir_, baseCostMa_[bucket],
-            (dtSamples_[bucket] >= 3 ? consistencyX1000(bucket) : 1000));
-        if (n > 0 && (size_t)n < sizeof(buf)) {
-            // 这些字段使用固定枚举值，避免把未经校验的外部文本带入状态协议。
-            std::string status(buf, (size_t)n);
-            status += "schema_version=2\n";
-            status += "seq=" + std::to_string(++fsmStatusSeq_) + "\n";
-            status += "timestamp=" + std::to_string((long long)time(nullptr)) + "\n";
-            status += "owner=kin_daemon\nreason=smart_policy\nevent=";
-            status += (event && event[0]) ? event : "steady";
-            status += "\n";
-            status += "foreground_package=" + curAppName_ + "\n";
-            status += "foreground_category=" + std::to_string(curAppCategory_) + "\n";
-            status += "foreground_source=" + curFgSource_ + "\n";
-            status += kin::policyStatusFields(
-                decision, fasEngaged, romManaged,
-                liveFrame ? utilsLastWriteStatus_ : kin::WriteStatus::Unknown,
-                liveFrame ? "fsm_cpu_batch" : "inactive",
-                liveFrame ? std::string_view(utilsLastWriteNodes_) : std::string_view{},
-                liveFrame ? std::string_view(utilsLastWriteFailedNodes_) : std::string_view{});
-            status += "battery_state=";
-            status += batteryPolicy_.state(m.battPct, m.charging,
-                Config::AutoMode::auto_battery_enable, Config::AutoMode::crit_batt);
-            status += "\nthermal_state=";
-            status += kin::thermalStatus(thermalDecisionC(m), m.skinC, m.headroom,
-                                         m.headroomValid, m.hardClamp);
-            status += "\n";
-            writeFile(statusPath_.c_str(), status.c_str(), status.size());
+
+        char tmpBuf[320];
+        snprintf(tmpBuf, sizeof(tmpBuf), "%s.tmp.%ld.%lu", path, (long)getpid(), ++writeSeq);
+        const std::string tmp(tmpBuf);
+        int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd < 0 && errno == ENOENT) {
+            char dir[256];
+            snprintf(dir, sizeof(dir), "%s", path);
+            char* slash = strrchr(dir, '/');
+            if (slash) { *slash = '\0'; mkdir(dir, 0755); }
+            fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         }
+        if (fd < 0) {
+            logger_.Error("writeAppOwnedFile %s: open(tmp) errno=%d", path, errno);
+            return;
+        }
+        size_t off = 0;
+        while (off < len) {
+            ssize_t w = write(fd, data + off, len - off);
+            if (w > 0) { off += (size_t)w; continue; }
+            if (w < 0 && errno == EINTR) continue;
+            const int e = errno;
+            close(fd);
+            unlink(tmp.c_str());
+            logger_.Error("writeAppOwnedFile %s: write(tmp) errno=%d", path, e);
+            return;
+        }
+        if (fsync(fd) != 0) {
+            const int e = errno;
+            close(fd);
+            unlink(tmp.c_str());
+            logger_.Error("writeAppOwnedFile %s: fsync(tmp) errno=%d", path, e);
+            return;
+        }
+        close(fd);
+
+        auto applyMeta = [](const char* tmpPath, uid_t owner, int& opErrno, const char*& opName) -> bool {
+            if (chown(tmpPath, owner, 1023) != 0) {
+                opErrno = errno;
+                opName = "chown";
+                return false;
+            }
+            if (chmod(tmpPath, 0666) != 0) {
+                opErrno = errno;
+                opName = "chmod";
+                return false;
+            }
+            return true;
+        };
+
+        bool metaOk = false;
+        uid_t expectedUid = static_cast<uid_t>(0);
+        if (uidOk) {
+            int e = 0;
+            const char* op = "";
+            metaOk = applyMeta(tmp.c_str(), kinUid, e, op);
+            if (metaOk) {
+                expectedUid = kinUid;
+            } else {
+                logger_.Warn("writeAppOwnedFile %s: tmp %s(kin_uid=%lu) 失败 errno=%d，尝试降级 root:1023",
+                             path, op, (unsigned long)kinUid, e);
+            }
+        }
+        if (!metaOk) {
+            int e = 0;
+            const char* op = "";
+            if (!applyMeta(tmp.c_str(), static_cast<uid_t>(0), e, op)) {
+                logger_.Error("writeAppOwnedFile %s: 降级 %s(root:1023) 失败 errno=%d，不 rename", path, op, e);
+                unlink(tmp.c_str());
+                return;
+            }
+            expectedUid = static_cast<uid_t>(0);
+            logger_.Warn("writeAppOwnedFile %s: Kin 元数据不可用，tmp 已降级为 root:1023 mode=0666，待校验后 rename", path);
+        }
+
+        // v1.2: fd 已关闭，applyMeta 成功后、rename 前用 stat(tmp) 校验实际元数据。
+        struct stat st {};
+        if (stat(tmp.c_str(), &st) != 0) {
+            const int e = errno;
+            logger_.Error("writeAppOwnedFile %s: stat(tmp) 校验失败 errno=%d，不 rename", path, e);
+            unlink(tmp.c_str());
+            return;
+        }
+        const unsigned int actualMode = static_cast<unsigned int>(st.st_mode & 0777);
+        if (st.st_uid != expectedUid ||
+            st.st_gid != static_cast<gid_t>(1023) ||
+            actualMode != 0666u) {
+            logger_.Error("writeAppOwnedFile %s: tmp 元数据校验不符，期望 uid:gid=%lu:%lu mode=%03o，实际 uid:gid=%lu:%lu mode=%03o，不 rename",
+                          path,
+                          (unsigned long)expectedUid, 1023UL, 0666u,
+                          (unsigned long)st.st_uid, (unsigned long)st.st_gid, actualMode);
+            unlink(tmp.c_str());
+            return;
+        }
+
+        if (rename(tmp.c_str(), path) != 0) {
+            logger_.Error("writeAppOwnedFile %s: rename errno=%d", path, errno);
+            unlink(tmp.c_str());
+            return;
+        }
+
+        // AC-O2: media rename 成功后立刻镜像（同锁段）；失败不回滚 media。
+        const char* base = strrchr(path, '/');
+        base = base ? base + 1 : path;
+        if (strcmp(base, "auto_status.txt") != 0 &&
+            strcmp(base, "capabilities.txt") != 0) {
+            return;
+        }
+        if (!uidOk || kinUid == 0) {
+            logger_.Error("writeAppOwnedFile %s: 无法确认 Kin uid(uidOk=%d kinUid=%lu)，跳过 %s 镜像，media 文件保持不变",
+                          path, uidOk ? 1 : 0, (unsigned long)kinUid, base);
+            return;
+        }
+        mirrorAppOwnedToKinAi(path, data, len, kinUid);
     }
 
     static void writeFile(const char* path, const char* data, size_t len) {
         if (!path || !data || len == 0) return;
         // 状态文件使用同目录临时文件+完整写入+fsync+rename，避免 App 读到半份快照。
-        // 唯一临时名和进程内互斥避免状态/能力文件并发写入互相清理临时文件。
-        static std::mutex writeMtx;
+        // 与 writeAppOwnedFile 共用 aiWriteMtx()；唯一临时名避免 tmp 名冲突。
         static std::atomic<unsigned long> writeSeq{0};
-        std::lock_guard<std::mutex> lock(writeMtx);
+        std::lock_guard<std::mutex> lock(aiWriteMtx());
         char tmpBuf[320];
         snprintf(tmpBuf, sizeof(tmpBuf), "%s.tmp.%ld.%lu", path, (long)getpid(), ++writeSeq);
         const std::string tmp(tmpBuf);
@@ -1983,15 +2203,111 @@ private:
         if (!ok) return -1;
         return kin::batteryCurrentMa(raw, curUnit_, curLargeStreak_);
     }
+    // 屏幕亮/灭: 多面板汇总(折叠屏关键)。
+    // 旧实现只挑第一个可读的 brightness 并永久缓存 —— 折叠屏内外屏是两个 backlight 设备,
+    // 缓存到内屏时, 折起来用外屏会被误判成"息屏"(进而压频), 即"折叠屏亮灭识别失败"。
+    // 现在: 每次同时读所有可用面板 + bl_power, 任一屏亮即判亮屏; 全部读失败则重新探测。
     int readScreenOn() {
-        if (!screenPath_) {   // 候选列表见 Soc 适配层
-            for (const char* const* pp = Soc::kScreenBacklight; *pp; ++pp) {
-                bool ok; readRawLong(*pp, ok); if (ok) { screenPath_ = *pp; break; }
+        if (screenPanelCount_ <= 0) probeScreenPanels();
+        if (screenPanelCount_ <= 0) return readScreenOnDpms();   // 无 backlight 设备 → DRM dpms 兜底
+
+        kin::PanelReading rd[8];
+        int n = 0;
+        bool anyOk = false;
+        for (int i = 0; i < screenPanelCount_ && n < 8; ++i) {
+            const ScreenPanel& sp = screenPanels_[i];
+            // slot 15 复用: 每轮只缓存第一个面板的 fd, 其余用一次性读(面板数通常 1~2, 开销可忽略)
+            bool ok = false;
+            long br;
+            if (i == 0) br = readFdLong(15, sp.brightness, ok);
+            else        br = readRawLong(sp.brightness, ok);
+            rd[n].brightness = ok ? br : -1;
+            if (ok) anyOk = true;
+            if (sp.hasBlPower) {
+                bool ok2 = false;
+                long bp = readRawLong(sp.blPower, ok2);
+                rd[n].hasBlPower = ok2;
+                rd[n].blPower = ok2 ? bp : -1;
             }
-            if (!screenPath_) return -1;
+            ++n;
         }
-        bool ok; long v = readFdLong(15, screenPath_, ok);   // slot 15
-        return ok ? (v > 0 ? 1 : 0) : -1;
+        const int st = kin::screenOnFromPanels(rd, n);
+        if (st < 0 && !anyOk) {
+            // 所有面板节点都读失败: 可能合盖后换了面板或节点被摘除 → 下次重新探测
+            screenPanelCount_ = -1;
+            return readScreenOnDpms();
+        }
+        return st;
+    }
+
+    // 探测所有可用的面板背光设备(含 bl_power 探测)。结果缓存, 读全失败时清空重探。
+    void probeScreenPanels() {
+        screenPanelCount_ = 0;
+        // ① 动态枚举 /sys/class/backlight/* —— 折叠屏各 OEM 命名不一(panel0/panel1/lcd/backlight/…),
+        //    固定列表会漏；目录枚举能覆盖任意命名。② 再补固定候选(老机型 leds 路径不在该 class 下)。
+        if (DIR* dir = opendir("/sys/class/backlight")) {
+            while (struct dirent* e = readdir(dir)) {
+                if (e->d_name[0] == '.' || screenPanelCount_ >= kMaxScreenPanels) continue;
+                char bp[256], pp[256];
+                snprintf(bp, sizeof(bp), "/sys/class/backlight/%s/brightness", e->d_name);
+                bool ok = false; readRawLong(bp, ok);
+                if (!ok) continue;
+                ScreenPanel& sp = screenPanels_[screenPanelCount_++];
+                snprintf(sp.brightness, sizeof(sp.brightness), "%s", bp);
+                snprintf(pp, sizeof(pp), "/sys/class/backlight/%s/bl_power", e->d_name);
+                bool okp = false; readRawLong(pp, okp);
+                sp.hasBlPower = okp;
+                if (okp) snprintf(sp.blPower, sizeof(sp.blPower), "%s", pp);
+            }
+            closedir(dir);
+        }
+        for (const char* const* d = Soc::kScreenBacklightDirs; *d; ++d) {
+            if (screenPanelCount_ >= kMaxScreenPanels) break;
+            char bpath[256], ppath[256];
+            snprintf(bpath, sizeof(bpath), "%s/brightness", *d);
+            bool ok = false;
+            readRawLong(bpath, ok);          // 以"能否读到"作为该面板存在的判据
+            if (!ok) continue;
+            bool dup = false;
+            for (int i = 0; i < screenPanelCount_; ++i)
+                if (strcmp(screenPanels_[i].brightness, bpath) == 0) { dup = true; break; }
+            if (dup) continue;
+            ScreenPanel& sp = screenPanels_[screenPanelCount_++];
+            snprintf(sp.brightness, sizeof(sp.brightness), "%s", bpath);
+            snprintf(ppath, sizeof(ppath), "%s/bl_power", *d);
+            bool okp = false; readRawLong(ppath, okp);
+            sp.hasBlPower = okp;
+            if (okp) snprintf(sp.blPower, sizeof(sp.blPower), "%s", ppath);
+        }
+        // 一次性记录探测结果: 折叠屏排障时能直接看到"识别到几块面板、每块路径"。
+        if (screenPanelCount_ > 0) {
+            char line[512];
+            int off = snprintf(line, sizeof(line), "屏幕面板: %d 块 [", screenPanelCount_);
+            for (int i = 0; i < screenPanelCount_ && off > 0 && off < (int)sizeof(line) - 64; ++i) {
+                off += snprintf(line + off, sizeof(line) - off, "%s%s", i ? ", " : "",
+                                screenPanels_[i].brightness);
+            }
+            snprintf(line + (off > 0 && off < (int)sizeof(line) - 2 ? off : 0),
+                     off > 0 && off < (int)sizeof(line) - 2 ? sizeof(line) - off : 1, "]");
+            logger_.Info("%s", line);
+        } else {
+            logger_.Debug("屏幕面板: 未发现 backlight 设备, 将用 DRM dpms 兜底");
+        }
+    }
+
+    // 兜底: 没有 backlight 设备时用 DRM 连接器 dpms(On/Off)。
+    int readScreenOnDpms() {
+        for (const char* const* p = Soc::kScreenDpms; *p; ++p) {
+            char buf[32] = {0};
+            int fd = open(*p, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (n <= 0) continue;
+            int st = kin::screenOnFromDpms(buf);
+            if (st >= 0) return st;
+        }
+        return -1;
     }
 
     // ── 持久化(每桶 alpha,obs,last_seen) ──
