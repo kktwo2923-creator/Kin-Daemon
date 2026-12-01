@@ -1800,8 +1800,18 @@ private:
             strcmp(base, "capabilities.txt") != 0) {
             return;
         }
+        // App 未安装/数据目录缺失时，mkdir(kin_ai) 会持续 ENOENT。旧实现每秒写状态都打一条
+        // Error，日志被"mkdir errno=2"刷满。这里做退避：失败后 5 分钟内不再尝试，只警告一次。
+        static std::atomic<long> nextMirrorTry{0};
+        static std::atomic<bool> uidWarned{false};
+        const long nowSec = (long)time(nullptr);
+        if (nowSec < nextMirrorTry.load(std::memory_order_relaxed)) return;
+
         if (kinUid == 0) {
-            logger_.Error("mirrorAppOwnedToKinAi %s: kinUid=0，跳过 %s 镜像", mediaPath, base);
+            if (!uidWarned.exchange(true)) {
+                logger_.Warn("mirrorAppOwnedToKinAi: 未取到 Kin App uid，暂停镜像（App 未安装？）");
+            }
+            nextMirrorTry.store(nowSec + 300, std::memory_order_relaxed);
             return;
         }
 
@@ -1810,13 +1820,17 @@ private:
         static std::atomic<unsigned long> mirrorSeq{0};
 
         if (mkdir(kKinAiDir, 0700) != 0 && errno != EEXIST) {
-            logger_.Error("mirrorAppOwnedToKinAi %s: mkdir(%s) errno=%d，中止镜像",
-                          mediaPath, kKinAiDir, errno);
+            const int e = errno;
+            // 目录不存在 = App 没装或数据被清；其余错误也给一个短退避，避免每秒重试刷日志。
+            nextMirrorTry.store(nowSec + (e == ENOENT ? 300 : 60), std::memory_order_relaxed);
+            logger_.Warn("mirrorAppOwnedToKinAi: mkdir(%s) errno=%d，暂停镜像 %ds",
+                         kKinAiDir, e, e == ENOENT ? 300 : 60);
             return;
         }
         if (chown(kKinAiDir, kinUid, static_cast<gid_t>(kinUid)) != 0) {
-            logger_.Error("mirrorAppOwnedToKinAi %s: chown(%s, Kin:Kin) errno=%d，中止镜像",
-                          mediaPath, kKinAiDir, errno);
+            nextMirrorTry.store(nowSec + 300, std::memory_order_relaxed);
+            logger_.Warn("mirrorAppOwnedToKinAi: chown(%s) errno=%d，暂停镜像 300s",
+                         kKinAiDir, errno);
             return;
         }
         // 规格 P0.3：从 files/ 读 security.selinux，再显式套到目录/文件。
@@ -1824,8 +1838,9 @@ private:
         char appCtx[256];
         const ssize_t appCtxLen = getxattr(kFilesDir, "security.selinux", appCtx, sizeof(appCtx) - 1);
         if (appCtxLen <= 0) {
-            logger_.Error("mirrorAppOwnedToKinAi %s: getxattr(%s, security.selinux) errno=%d，中止镜像",
-                          mediaPath, kFilesDir, errno);
+            nextMirrorTry.store(nowSec + 300, std::memory_order_relaxed);
+            logger_.Warn("mirrorAppOwnedToKinAi: getxattr(%s, security.selinux) errno=%d，暂停镜像 300s",
+                         kFilesDir, errno);
             return;
         }
         appCtx[appCtxLen] = '\0';

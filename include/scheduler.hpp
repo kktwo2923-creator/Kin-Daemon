@@ -118,7 +118,7 @@ private:
     std::mutex  pushMtx_;
     std::string pushedTopApp_;
     std::atomic<long long> lastPushMs_{0};
-    static constexpr long long kPushTtlMs = 6000;  // 推送有效期(ms): 3×心跳(2s), 心跳偶发跳拍不误废
+    static constexpr long long kPushTtlMs = 15000; // 推送有效期(ms): 兼容旧版10s/新版2s心跳，服务停后自动回退
     // auto/FSM 快路: getTopAppFast 返回的顶层可能是黑名单(输入法/launcher/systemui 与真 App 同在 top-app)。
     // 黑名单时回退到上一个"非黑名单"前台, 避免拿键盘当前台误报 类=-1。
     // autoModeTask 会在 auto 快路读写它 → 用 fgMtx_ 守护, 防 std::string 数据竞争。
@@ -129,6 +129,17 @@ private:
     kin::PresenceCache<> lastGoodFgPresence_;
     static constexpr const char* topAppPath = "/sdcard/Android/Kin/topapp.txt";
     static constexpr const char* storageTopAppPath = "/storage/emulated/0/Android/Kin/topapp.txt";
+
+    // topapp.txt 是原子替换文件；仅在 mtime/inode 真正变化时刷新推送时间。
+    // 否则 App 被杀后文件会留下旧包名，auto 每 tick 读盘却把旧值重新标成 fresh，
+    // cpuset 兜底永远进不去。
+    struct PushFileStamp {
+        long long sec = 0;
+        long long nsec = 0;
+        unsigned long long inode = 0;
+        int path = -1;
+        bool valid = false;
+    } pushFileStamp_;
 
     // ── App 类别缓存(ApplicationInfo.category): 每包名仅 dumpsys 一次, 之后命中缓存 ──
     // 取值: UNDEFINED=-1 GAME=0 AUDIO=1 VIDEO=2 IMAGE=3 SOCIAL=4 NEWS=5 MAPS=6 PRODUCTIVITY=7。
@@ -227,6 +238,11 @@ private:
     static long long nowMs() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    static long long wallNowMs() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
     }
 
     // 缓存上一次写入的 (min,max,gov)，相同则跳过 sysfs 写，避免抖动场景重复刷盘
@@ -3363,50 +3379,76 @@ public:
     }
 
 
-    // 启动 seed: 主动读已有 topapp.txt 写入 pushedTopApp_/lastPushMs_。
-    // 仅靠 inotify CLOSE_WRITE 时，启动瞬间文件已在且无新写 → havePush=false，
-    // 首 tick 走 cpuset/focus；游戏前台 dumpsys 卡死会永久阻塞 autoModeTask。
-    // 复用 onTopAppChanged 的校验与锁序；不 wakeFsm（调用点已在 auto 主循环前/内）。
-    // 读盘刷新 pushedTopApp_/lastPushMs_。启动 seed 与每 tick 保鲜共用。
-    // 无障碍心跳若停，仍可凭文件内容保持 havePush，避免 6s TTL 过期后掉进 dumpsys 兜底。
-    bool refreshTopAppPushFromDisk(bool logSeed) {
+    // 读取 topapp.txt 及其文件版本。App 每次心跳都用 tmp+mv 原子替换，因此 inode/mtime
+    // 会变化；App 被杀后文件会停在旧 mtime。仅凭内容不能判断心跳是否仍在。
+    bool readTopAppFile(const char* path, int pathId, char* buf, size_t cap,
+                        PushFileStamp* stamp) {
+        if (!path || !buf || cap < 2 || !stamp) return false;
+        struct stat before{}, after{};
+        if (stat(path, &before) != 0) return false;
+        if (!readNodeTrim(path, buf, cap) || !buf[0]) return false;
+        if (stat(path, &after) != 0) after = before;
+        stamp->sec = static_cast<long long>(after.st_mtim.tv_sec);
+        stamp->nsec = static_cast<long long>(after.st_mtim.tv_nsec);
+        stamp->inode = static_cast<unsigned long long>(after.st_ino);
+        stamp->path = pathId;
+        stamp->valid = true;
+        return kin::validPackageName(buf);
+    }
+
+    static bool samePushFile(const PushFileStamp& a, const PushFileStamp& b) {
+        return a.valid && b.valid && a.path == b.path && a.sec == b.sec &&
+               a.nsec == b.nsec && a.inode == b.inode;
+    }
+
+    // 启动 seed/每 tick 读盘都走这里，但只有文件 inode/mtime 真正变化时才刷新 lastPushMs_。
+    // 这样 App 服务停止后，旧 topapp.txt 会在 TTL 到期后退出推送优先级，回到二进制兜底。
+    // eventHint=true 只由 inotify 事件调用：即使某些 FUSE 文件系统 mtime 精度不足，也信任这次写入。
+    bool refreshTopAppPushFromDisk(bool logSeed, bool eventHint = false,
+                                   bool* contentChanged = nullptr) {
+        if (contentChanged) *contentChanged = false;
         char buf[256];
-        bool ok = readNodeTrim(topAppPath, buf, sizeof(buf));
+        PushFileStamp stamp{};
+        bool ok = readTopAppFile(topAppPath, 0, buf, sizeof(buf), &stamp);
         if (!ok || !buf[0])
-            ok = readNodeTrim(storageTopAppPath, buf, sizeof(buf));
+            ok = readTopAppFile(storageTopAppPath, 1, buf, sizeof(buf), &stamp);
         if (!ok || !buf[0]) return false;
-        if (!kin::validPackageName(buf)) return false;
+
+        const long long fileMs = stamp.sec * 1000LL + stamp.nsec / 1000000LL;
+        const long long ageMs = wallNowMs() - fileMs;
+        // 允许设备时钟小幅回拨；明显陈旧的启动 seed 不得被当成新鲜推送。
+        const bool freshByAge = ageMs <= kPushTtlMs && ageMs > -300000LL;
         bool changed = false;
+        bool fileChanged = false;
         {
             std::lock_guard<std::mutex> lk(pushMtx_);
-            lastPushMs_.store(nowMs());
+            fileChanged = !samePushFile(pushFileStamp_, stamp);
+            if (fileChanged) pushFileStamp_ = stamp;
             changed = (pushedTopApp_ != buf);
             if (changed) pushedTopApp_ = buf;
+            // tick 读盘不能给旧文件续命；inotify 事件本身可证明发生了写入。
+            if ((fileChanged || eventHint) && (freshByAge || eventHint))
+                lastPushMs_.store(nowMs(), std::memory_order_release);
         }
-        if (logSeed) logger.Info("topapp seed: %s (启动/主循环前)", buf);
-        return true;
+        if (contentChanged) *contentChanged = changed;
+        if (logSeed) {
+            if (freshByAge)
+                logger.Info("topapp seed: %s (启动/主循环前)", buf);
+            else
+                logger.Info("topapp seed: %s (文件已陈旧，转二进制兜底)", buf);
+        }
+        return freshByAge || eventHint;
     }
     void seedTopAppPush() { refreshTopAppPushFromDisk(true); }
 
     // App 推送 topapp.txt 变更: 记录包名+时刻, 立即重评前台(走 getForegroundPkg 会用到推送值)
     void onTopAppChanged() {
-        char buf[256];
-        if (!readNodeTrim(topAppPath, buf, sizeof(buf)) || !buf[0]) return;
-        if (!kin::validPackageName(buf)) return;
-        bool changed;
-        {
-            std::lock_guard<std::mutex> lk(pushMtx_);
-            lastPushMs_.store(nowMs());          // 先保鲜后改值, 都在锁内(防"新包名+旧时戳"错配)
-            changed = (pushedTopApp_ != buf);
-            if (changed) pushedTopApp_ = buf;
-        }
-        // 心跳同值重推: 只保鲜不唤醒 —— 否则亮屏空闲期每 2s 击穿一次 LIGHT_IDLE 慢拍(白耗电)。
-        if (!changed) return;
+        bool changed = false;
+        if (!refreshTopAppPushFromDisk(false, true, &changed) || !changed) return;
         // 智能/FSM 独占模式: 前台变化 → 立即唤醒 FSM tick 重采样(秒进/出游戏态, 不等 2s)。
         // evalForegroundOnce 在 auto 下本就 early-return, 改走唤醒更直接。
         if (autoActive_.load()) {
             // 息屏: 前台与调度无关(FSM 息屏恒 DEEP_IDLE), 推送值已存好, 但【不叫醒】FSM —— 省息屏唤醒。
-            // (即便 App 端漏关息屏心跳推送, daemon 这层也不会被每 2s 的重推拖醒。)
             // 亮屏后下一次推送(此时 screenState()!=0)即叫醒 FSM, 不影响解锁响应。
             if (autoMode_.screenState() == 0) return;
             wakeFsm();
