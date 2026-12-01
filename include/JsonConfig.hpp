@@ -44,12 +44,12 @@ public:
         }
         if (!file.is_open()) {
             // mode.txt 不存在时默认 balance，但保留明确诊断；service.sh 负责创建。
-            fprintf(stderr, "无法打开配置文件: %s 或 %s，使用默认 balance\n",
-                    paths[0], paths[1]);
+            logger.Warn("无法打开配置文件: %s 或 %s, 使用默认 balance", paths[0], paths[1]);
             mode = "balance";
             return;
         }
-        fprintf(stderr, "Kin mode.txt: %s\n", usedPath);
+        // 诊断信息走 Logger(DEBUG)：默认 INFO 级别不再把它打成一堆无时间戳的裸行。
+        logger.Debug("mode.txt 使用: %s", usedPath);
         std::string temp;
         getline(file, temp);
         // UTF-8 BOM: Windows 记事本保存会带上, 否则 token 变成 "\xEF\xBB\xBFauto" 直接判非法。
@@ -374,6 +374,35 @@ public:
         GpuFreq::min_mhz.store(Fastatoi(GpuFreq::min_freq.c_str()));
         GpuFreq::max_mhz.store(Fastatoi(GpuFreq::max_freq.c_str()));
         GpuFreq::enabled.store(GpuFreq::enable ? 1 : 0);
+    }
+
+    // 只读取 config.json 的 meta 节点(名称/版本/作者/日志级别)，供启动横幅在其它日志之前输出。
+    // 不 resetState、不发布快照、不写日志；完整配置仍由 readConfig() 载入(会再解析一次, 仅启动期)。
+    bool readMeta() {
+        const char* configPaths[] = {
+            configPath,
+            "/storage/emulated/0/Android/Kin/config.json"
+        };
+        ifstream ifs;
+        for (const char* path : configPaths) {
+            ifs.open(path, std::ios::binary);
+            if (ifs.is_open()) break;
+            ifs.clear();
+        }
+        if (!ifs.is_open()) return false;
+        std::string text((std::istreambuf_iterator<char>(ifs)),
+                         std::istreambuf_iterator<char>());
+        json_view_t peek;
+        if (json::parse(&peek, text.data(), text.data() + text.size()) != 0) return false;
+        try {
+            auto& m = peek["meta"];
+            readStr(m, "name",     Meta::name);
+            readInt(m, "version",  Meta::version);
+            readStr(m, "author",   Meta::author);
+            readStr(m, "loglevel", Meta::loglevel);
+        } catch (...) { return false; }
+        if (!Meta::loglevel.empty()) logger.setLogLevel(Meta::loglevel);
+        return true;
     }
 
     bool readConfig() {

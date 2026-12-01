@@ -159,8 +159,11 @@ public:
             writeStatus_.recordNode(filePath, kin::WriteStatus::Unchanged);
             return true;
         }
-        // 不以截断或读取失败推断节点值；保留失败语义，交调用方重试/报告。
-        if (comparison != kin::NodeComparison::Different) {
+        // 只有"内容超长"能确定节点值不可比较且不等于目标；读到 EBUSY/EAGAIN 等瞬态错误
+        // 不能推断节点值 —— 本机 cpufreq 在簇未活跃时 open 成功、read 返回 EBUSY，
+        // 旧的"读不到即判失败"会让 Kin 连写都不写就报"调速器写入失败"，并被调用方每拍重试。
+        // 因此 Unreadable 降级为盲写，让真正的 write() 结果决定成败（写不进去仍是 false）。
+        if (comparison == kin::NodeComparison::TooLong) {
             writeStatus_.recordNode(filePath, kin::WriteStatus::Failed);
             return false;
         }

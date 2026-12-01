@@ -29,6 +29,7 @@
 #include "CpuTempGuard.hpp"
 #include "BatteryCurrent.hpp"
 #include "SmartLearning.hpp"
+#include "ModelMeta.hpp"
 #include "ChargeAware.hpp"
 #include <atomic>
 #include <mutex>
@@ -367,6 +368,161 @@ public:
         return base;
     }
 
+    // ── 学习模型的配置指纹 ──
+    // 只把"会影响学习解释"的字段算进去：热阈值/学习率/会话权重/时段/夜间/低电/探索/FSM 覆盖。
+    // 日志级别、UI 风格、路径等不进指纹，避免无意义换代把用户已有的学习作废。
+    unsigned long long learningConfigHash() const {
+        kin::HashBuilder h;
+        h.addI64(Config::kClusterCount);
+        for (int i = 0; i < Config::kClusterCount; ++i) h.addI64(Config::Policy::CpuPolicy[i]);
+        using namespace Config::AutoMode;
+        h.addI64(warm_temp); h.addI64(cool_temp); h.addI64(hot_temp); h.addI64(vhot_temp);
+        h.addI64(veto_temp); h.addI64(skin_temp); h.addI64(junction_hard_temp);
+        h.addI64(low_batt); h.addI64(crit_batt);
+        h.addI64(night_start); h.addI64(night_end);
+        h.addI64(learn_rate); h.addI64(drain_high);
+        h.addI64(dt_vhot); h.addI64(dt_hot); h.addI64(dt_drainy); h.addI64(dt_sustained);
+        h.addI64(dt_thermal_hit); h.addI64(dt_thermal_hit_skin_cool); h.addI64(dt_clean_cool);
+        h.addBool(conf_var_enable); h.addI64(mad_scale); h.addI64(obs_retain_pct);
+        h.addBool(auto_battery_enable); h.addBool(night_quiet_enable);
+        h.addI64(battery_bias);
+        h.addStr(cool_lean.c_str()); h.addStr(charge_lean.c_str());
+        h.addBool(explore_enable); h.addI64(explore_pct);
+        h.addI64(explore_offset); h.addI64(reward_step);
+        for (int i = 0; i < 6; ++i) {
+            h.addI64(fsmPolicyTable[i].maxL);
+            h.addI64(fsmPolicyTable[i].maxB);
+            h.addI64(fsmPolicyTable[i].gpu);
+        }
+        return h.value();
+    }
+
+    // 配置应用后调用(由调度在 applyAllConfig 之后触发)。指纹变化才换代并立即落盘；
+    // 不改变 alpha 数值、不重置学习 —— 换代语义先只做"标记 + 计数"，是否清样本留给后续版本。
+    void noteConfigApplied() {
+        std::lock_guard<std::recursive_mutex> lk(mtx_);
+        ensureInit();
+        const unsigned long long h = learningConfigHash();
+        if (modelMeta_.onConfigApplied(h)) {
+            lastLearningHash_ = h;
+            saveState();
+            logger_.Info("自动模式: 配置指纹变化 → 学习代际 %u (%s)",
+                         modelMeta_.generation, kin::modelOriginToken(modelMeta_.origin));
+        }
+    }
+
+    static const char* takeoverPhaseToken(int p) {
+        switch (p) {
+            case kPhaseChecking:  return "checking";
+            case kPhaseActive:    return "active";
+            case kPhaseRestoring: return "restoring";
+            default:              return "inactive";
+        }
+    }
+
+    // ── 自动接管事务(仅状态，无副作用) ──
+    void takeoverEnter(const char* owner) {
+        takeoverPhase_ = kPhaseChecking;
+        ++takeoverSeq_;
+        if (owner && owner[0]) {
+            size_t n = 0;
+            for (; owner[n] && n + 1 < sizeof(takeoverOwner_); ++n) takeoverOwner_[n] = owner[n];
+            takeoverOwner_[n] = '\0';
+        }
+        takeoverLastResult_ = "checking";
+    }
+    void takeoverMarkActive() {
+        takeoverPhase_ = kPhaseActive;
+        takeoverLastResult_ = "active";
+    }
+    void takeoverExit(bool restorePending) {
+        takeoverPhase_ = kPhaseRestoring;
+        ++takeoverSeq_;
+        takeoverLastResult_ = restorePending ? "restore_pending" : "restoring";
+    }
+    void takeoverSettled() {
+        takeoverPhase_ = kPhaseInactive;
+        takeoverLastResult_ = "idle";
+    }
+
+    // 退出 auto 后 FSM 不再写状态文件，若只改内存字段，App 会一直看到上一次的
+    // takeover_phase=active。这里只重写状态文件的接管段与 resolved/seq/timestamp，
+    // 其余遥测保持最后一次 FSM 快照不动(它们本来就是"最后一次自动决策"的记录)。
+    void flushTakeoverStatus(const char* resolvedToken) {
+        FILE* fp = fopen(kStatusPath, "r");
+        if (!fp) return;
+        std::string out;
+        char line[512];
+        while (fgets(line, sizeof(line), fp)) {
+            if (strncmp(line, "takeover_", 9) == 0) continue;
+            if (strncmp(line, "seq=", 4) == 0) continue;
+            if (strncmp(line, "timestamp=", 10) == 0) continue;
+            if (resolvedToken && resolvedToken[0] && strncmp(line, "resolved=", 9) == 0) {
+                out += "resolved=";
+                out += resolvedToken;
+                out += "\n";
+                continue;
+            }
+            out += line;
+        }
+        fclose(fp);
+        out += "takeover_phase=";
+        out += takeoverPhaseToken(takeoverPhase_);
+        out += "\n";
+        out += "takeover_seq=" + std::to_string(takeoverSeq_) + "\n";
+        out += "takeover_reject_count=" + std::to_string(takeoverReject_) + "\n";
+        out += "takeover_last_result=";
+        out += takeoverLastResult_ ? takeoverLastResult_ : "none";
+        out += "\n";
+        out += "takeover_failed_mask=" + std::to_string(takeoverFailedMask_) + "\n";
+        out += "takeover_owner=";
+        out += takeoverOwner_[0] ? takeoverOwner_ : "none";
+        out += "\n";
+        out += "seq=" + std::to_string(++fsmStatusSeq_) + "\n";
+        out += "timestamp=" + std::to_string((long long)time(nullptr)) + "\n";
+        writeAppOwnedFile(kStatusPath, out.c_str(), out.size());
+    }
+    void takeoverNoteBatch(bool failed, unsigned mask) {
+        takeoverFailedMask_ = mask;
+        if (failed && takeoverReject_ < 0xFFFFFFFFull) ++takeoverReject_;
+        takeoverLastResult_ = failed ? "write_failed" : "write_ok";
+    }
+    // 把上一批失败节点归类成资源域位图(仅用于状态展示)。
+    static unsigned classifyFailedMask(const std::string& failed) {
+        if (failed.empty()) return 0;
+        unsigned m = 0;
+        auto has = [&failed](const char* s) { return failed.find(s) != std::string::npos; };
+        if (has("scaling_max_freq") || has("scaling_min_freq") ||
+            has("cpuinfo_max_freq") || has("cpuinfo_min_freq")) m |= kMaskCpuCaps;
+        if (has("scaling_governor") || has("hispeed") || has("target_loads") ||
+            has("up_rate_limit") || has("down_rate_limit")) m |= kMaskGovernor;
+        if (has("kgsl") || has("devfreq")) m |= kMaskGpu;
+        if (has("/online")) m |= kMaskCores;
+        if (has("uclamp")) m |= kMaskUclamp;
+        if (has("/proc/sys/")) m |= kMaskSched;
+        return m;
+    }
+    // 逐簇账本：只记录请求/期望 OPP/回读/待确认/外部限制，不参与决策。
+    // expectedKHz 是请求经"本簇可用频点向下对齐"后的值：内核通常会把非 OPP 请求落到
+    // 最近的较低频点，这是正常行为，不能算 pending；只有回读低于期望值才视为外部收紧。
+    void setClusterLedger(int idx, int requestKHz, int expectedKHz, int readbackKHz) {
+        if (idx < 0 || idx >= Config::kClusterCount) return;
+        ClusterLedger& e = clusterLedger_[idx];
+        e.requestKHz  = requestKHz;
+        e.expectedKHz = expectedKHz;
+        e.readbackKHz = readbackKHz;
+        // 簇整簇离线(affected_cpus 为空)时读不到 scaling_max_freq，这不是"待确认"，
+        // 而是本轮没有可写对象：单独标 offline，且不累计 retry，避免把离线簇误报成写失败。
+        e.offline = (readbackKHz <= 0);
+        const bool ok = (!e.offline && expectedKHz > 0 && readbackKHz == expectedKHz);
+        e.writeOk  = ok;
+        e.pending  = (!e.offline && !ok);
+        e.external = (!e.offline && expectedKHz > 0 && readbackKHz < expectedKHz);
+        if (e.offline || ok) e.retry = 0;
+        else if (e.retry < 65535) ++e.retry;
+        ++clusterSeq_;
+    }
+
     // FSM 模式下的实时状态(含 FSM 状态名与本 tick 频率上限)
     void writeFsmStatus(const Metrics& m, int alpha, const char* fsmState, int maxL, int maxB,
                         const kin::PolicyDecision& decision, bool fasEngaged, bool romManaged) {
@@ -409,6 +565,51 @@ public:
             status += "foreground_package=" + curAppName_ + "\n";
             status += "foreground_category=" + std::to_string(curAppCategory_) + "\n";
             status += "foreground_source=" + curFgSource_ + "\n";
+            // 接管事务与逐簇账本：让 App 能区分"决策目标 / 已写入 / 待确认 / 外部限制"。
+            status += "takeover_phase=";
+            status += takeoverPhaseToken(takeoverPhase_);
+            status += "\n";
+            status += "takeover_seq=" + std::to_string(takeoverSeq_) + "\n";
+            status += "takeover_reject_count=" + std::to_string(takeoverReject_) + "\n";
+            status += "takeover_last_result=";
+            status += takeoverLastResult_ ? takeoverLastResult_ : "none";
+            status += "\n";
+            status += "takeover_failed_mask=" + std::to_string(takeoverFailedMask_) + "\n";
+            status += "takeover_owner=";
+            status += takeoverOwner_[0] ? takeoverOwner_ : "none";
+            status += "\n";
+            // 模型元数据：App 可据此显示"新模型/续接/配置变化重学/记录损坏重学"。
+            status += "model_origin=";
+            status += kin::modelOriginToken(modelMeta_.origin);
+            status += "\n";
+            status += "model_generation=" + std::to_string(modelMeta_.generation) + "\n";
+            {
+                char hx[24];
+                snprintf(hx, sizeof(hx), "%016llx", (unsigned long long)modelMeta_.configHash);
+                status += "model_config_hash=";
+                status += hx;
+                status += "\n";
+            }
+            status += "model_persist=";
+            status += modelMeta_.persistOk ? "ok" : "failed";
+            status += "\n";
+            status += "model_persist_errno=" + std::to_string(modelMeta_.persistErrno) + "\n";
+            status += "model_samples=" + std::to_string(modelMeta_.sampleCount) + "\n";
+            for (int i = 0; i < Config::kClusterCount; ++i) {
+                const int pol = Config::Policy::CpuPolicy[i];
+                if (pol < 0) continue;
+                const ClusterLedger& e = clusterLedger_[i];
+                status += "policy" + std::to_string(pol) + "_cluster=" + std::to_string(i) + "\n";
+                status += "policy" + std::to_string(pol) + "_request_khz=" + std::to_string(e.requestKHz) + "\n";
+                status += "policy" + std::to_string(pol) + "_expected_khz=" + std::to_string(e.expectedKHz) + "\n";
+                status += "policy" + std::to_string(pol) + "_readback_khz=" + std::to_string(e.readbackKHz) + "\n";
+                status += "policy" + std::to_string(pol) + "_pending=" + (e.pending ? "1" : "0") + "\n";
+                status += "policy" + std::to_string(pol) + "_retry=" + std::to_string(e.retry) + "\n";
+                status += "policy" + std::to_string(pol) + "_write_ok=" + (e.writeOk ? "1" : "0") + "\n";
+                status += "policy" + std::to_string(pol) + "_offline=" + (e.offline ? "1" : "0") + "\n";
+                status += "policy" + std::to_string(pol) + "_external=" + (e.external ? "1" : "0") + "\n";
+            }
+            status += "cluster_ledger_seq=" + std::to_string(clusterSeq_) + "\n";
             // 当前实际绑定的画像名(通篇检测 #15): App 之前只能看到"跟随全局",
             // 因为协议里有 profile 字段但守护从不写。auto 独占时不套画像 → 留空。
             {
@@ -663,6 +864,48 @@ private:
     kin::WriteStatus utilsLastWriteStatus_ = kin::WriteStatus::Unknown;
     std::string utilsLastWriteNodes_;        // 上一批逐节点计数摘要(空=无节点记录)
     std::string utilsLastWriteFailedNodes_;  // 上一批失败节点路径(空=无失败)
+
+    // ── 自动接管事务视图 ──
+    // 借鉴 RQ V11.28 的 autophase/autoseq/autoreject：把"是否接管、第几次接管、被拒几次、
+    // 最后一批哪些域写失败"变成可读状态，而不是只散落在日志里。
+    // 注意：这是【状态展示】，不参与任何调频决策；真正写节点仍走原 FreqWriter/PolicyResolver。
+    enum TakeoverPhase : int { kPhaseInactive = 0, kPhaseChecking = 1, kPhaseActive = 2, kPhaseRestoring = 3 };
+    int                    takeoverPhase_ = kPhaseInactive;
+    unsigned long long     takeoverSeq_ = 0;
+    unsigned long long     takeoverReject_ = 0;      // 写批次失败 + 外部拒绝累计
+    unsigned               takeoverFailedMask_ = 0;  // 上一批失败域位图(见 kMask*)
+    char                   takeoverOwner_[16] = "none";
+    const char*            takeoverLastResult_ = "none";
+
+    static constexpr unsigned kMaskCpuCaps  = 1u << 0;
+    static constexpr unsigned kMaskGovernor = 1u << 1;
+    static constexpr unsigned kMaskGpu      = 1u << 2;
+    static constexpr unsigned kMaskCores    = 1u << 3;
+    static constexpr unsigned kMaskUclamp   = 1u << 4;
+    static constexpr unsigned kMaskSched    = 1u << 5;
+
+    // ── 逐簇上限账本 ──
+    // 借鉴 RQ V11.28 的逐簇 request/readback/pending：每簇记录"请求值、写后回读、是否待确认、
+    // 连续重试次数、是否被外部限制"。只做观测，不改变写入顺序与策略。
+    struct ClusterLedger {
+        int            requestKHz  = -1;
+        int            expectedKHz = -1;
+        int            readbackKHz = -1;
+        unsigned short retry       = 0;
+        bool           pending     = false;
+        bool           writeOk     = false;
+        bool           external    = false;
+        bool           offline     = false;
+    };
+    ClusterLedger    clusterLedger_[Config::kClusterCount];
+    unsigned long long clusterSeq_ = 0;
+
+    // ── 模型元数据(来源/代际/配置指纹/持久化结果) ──
+    // 借鉴 RQ V11.28 的 automodelorigin/automodel：让 App 能区分"新模型 / 续接 / 配置变化重学 /
+    // 记录损坏重学"，而不是只看到一组 alpha。只做观测与诊断，不改变学习算法本身。
+    kin::ModelMeta      modelMeta_;
+    bool                modelMetaLoaded_ = false;
+    unsigned long long  lastLearningHash_ = 0;
 
     // 亮屏会话累计
     bool inSession_      = false;
@@ -1059,6 +1302,7 @@ private:
         alphaRaw_[bucket] = na;
         const int explLog = explDir_;
         explDir_ = 0; explOffset_ = 0;   // 探索仅作用于本会话, 结算后清除
+        modelMeta_.addSamples(1);        // 模型样本计数(饱和, 仅用于状态展示与换代对比)
         saveState();
 
         logger_.Info("自动模式学习: 桶%d alpha %d→%d (dt=%d lr=%d 探索=%d 奖励=%d 均流=%dmA 基线=%dmA 时长权=%d 信任=%d 峰温=%d 热击=%d 掉电=%d%%/h obs=%d conf=%d)",
@@ -1807,8 +2051,8 @@ private:
         mirrorAppOwnedToKinAi(path, data, len, kinUid);
     }
 
-    static void writeFile(const char* path, const char* data, size_t len) {
-        if (!path || !data || len == 0) return;
+    static bool writeFile(const char* path, const char* data, size_t len) {
+        if (!path || !data || len == 0) return false;
         // 状态文件使用同目录临时文件+完整写入+fsync+rename，避免 App 读到半份快照。
         // 与 writeAppOwnedFile 共用 aiWriteMtx()；唯一临时名避免 tmp 名冲突。
         static std::atomic<unsigned long> writeSeq{0};
@@ -1824,7 +2068,7 @@ private:
             if (slash) { *slash = '\0'; mkdir(dir, 0755); }
             fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         }
-        if (fd < 0) return;
+        if (fd < 0) return false;
         size_t off = 0;
         while (off < len) {
             ssize_t w = write(fd, data + off, len - off);
@@ -1832,15 +2076,16 @@ private:
             if (w < 0 && errno == EINTR) continue;
             close(fd);
             unlink(tmp.c_str());
-            return;
+            return false;
         }
         if (fsync(fd) != 0) {
             close(fd);
             unlink(tmp.c_str());
-            return;
+            return false;
         }
         close(fd);
-        if (rename(tmp.c_str(), path) != 0) unlink(tmp.c_str());
+        if (rename(tmp.c_str(), path) != 0) { unlink(tmp.c_str()); return false; }
+        return true;
     }
     static int normTemp(long raw) {
         long c;
@@ -2318,11 +2563,33 @@ private:
             alphaRaw_[i] = 500; obsX100_[i] = 0; lastSeen_[i] = 0; baseCostMa_[i] = -1;
             dtMean100_[i] = 0; dtMad100_[i] = 0; dtSamples_[i] = 0;
         }
+        // 配置指纹必须在解析前算好：用于判断磁盘上的模型是不是同一代。
+        const unsigned long long curHash = learningConfigHash();
+        lastLearningHash_ = curHash;
+        bool filePresent = false, fileValid = false, sawMeta = false, sawBucket = false;
+        unsigned diskGen = 0, diskSamples = 0;
+        unsigned long long diskHash = 0;
         FILE* fp = fopen(kStatePath, "r");
-        if (!fp) { logger_.Info("自动模式: 无历史学习状态, 全部桶中性 alpha=500 conf=0"); return; }
-        char line[160];
+        if (!fp) {
+            modelMeta_.onLoad(false, false, 0, 0, 0, curHash);
+            modelMetaLoaded_ = true;
+            logger_.Info("自动模式: 无历史学习状态, 全部桶中性 alpha=500 conf=0 (模型代际 %u)",
+                         modelMeta_.generation);
+            return;
+        }
+        filePresent = true;
+        char line[192];
         int loaded = 0;
         while (fgets(line, sizeof(line), fp)) {
+            if (strncmp(line, "meta=", 5) == 0) {
+                kin::ModelMeta tmp;
+                if (kin::ModelMeta::parseLine(line, tmp)) {
+                    diskGen = tmp.generation; diskHash = tmp.configHash;
+                    diskSamples = tmp.sampleCount;
+                    sawMeta = true; fileValid = true;
+                }
+                continue;
+            }
             // 字段: alpha,obs,last_seen[,base_cost[,dt_mean,dt_mad,dt_samples]] —— 后段可选, 兼容旧 4/5 字段格式
             int idx, a, obs, bc = -1, dm = 0, dmad = 0, ds = 0; long ls;
             int got = sscanf(line, "b%d=%d,%d,%ld,%d,%d,%d,%d", &idx, &a, &obs, &ls, &bc, &dm, &dmad, &ds);
@@ -2334,12 +2601,26 @@ private:
                 if (got >= 8) { dtMean100_[idx] = dm; dtMad100_[idx] = (dmad > 0 ? dmad : 0);
                                 dtSamples_[idx] = (ds > 0 ? ds : 0); }
                 loaded++;
+                sawBucket = true;
             }
         }
         fclose(fp);
-        logger_.Info("自动模式: 已载入 %d/12 桶学习状态", loaded);
+        // 旧版文件没有 meta 行：只要桶数据存在就视为"同一配置续接"，避免升级即换代；
+        // 空文件/全是坏行则按记录损坏处理。
+        if (!sawMeta) {
+            if (sawBucket) { diskHash = curHash; diskGen = 1; fileValid = true; }
+            else           { fileValid = false; }
+        }
+        modelMeta_.onLoad(filePresent, fileValid, diskGen, diskHash, diskSamples, curHash);
+        modelMetaLoaded_ = true;
+        // 旧版状态文件没有 meta 行：本次载入判为 continued 后立即补写一行，
+        // 让下一次启动能据此正确区分"续接 / 配置换代 / 记录损坏"，而不是永远走兼容分支。
+        if (!sawMeta) saveState();
+        logger_.Info("自动模式: 已载入 %d/12 桶学习状态 (origin=%s gen=%u)",
+                     loaded, kin::modelOriginToken(modelMeta_.origin), modelMeta_.generation);
     }
     void saveState() {
+        std::string out = modelMeta_.toLine();
         char buf[1024];
         int off = 0;   // 不写注释头(用户要求 auto_state.txt 不带注释)
         for (int i = 0; i < 12 && off < (int)sizeof(buf); i++) {
@@ -2348,6 +2629,10 @@ private:
                             clampi(obsX100_[i], 0, ASB_OBS_CAP_X100), lastSeen_[i],
                             baseCostMa_[i], dtMean100_[i], dtMad100_[i], dtSamples_[i]);
         }
-        if (off > 0) writeFile(kStatePath, buf, (size_t)off);
+        if (off > 0) out.append(buf, (size_t)off);
+        if (out.empty()) return;
+        errno = 0;
+        const bool ok = writeFile(kStatePath, out.data(), out.size());
+        modelMeta_.onPersistResult(ok, ok ? 0 : (errno ? errno : EIO));
     }
 };

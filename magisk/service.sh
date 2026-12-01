@@ -179,7 +179,7 @@ if [ -f "$MODDIR/.cts_enabled" ] && [ -f "$MODDIR/Kinetic" ]; then
                 # 拿不到锁说明动作面板正在重启, 这一拍让给它, 下一拍再检查。
                 if [ "$_locked" -eq 1 ] || ! command -v kinetic_lock_acquire >/dev/null 2>&1; then
                     if ! pidof Kinetic >/dev/null 2>&1; then
-                        LD_LIBRARY_PATH="$CTS_LIB:$LD_LIBRARY_PATH" nohup "$CTS_BIN" > "$CTS_DIR/log.txt" 2>&1 &
+                        LD_LIBRARY_PATH="$CTS_LIB:$LD_LIBRARY_PATH" nohup "$CTS_BIN" >> "$CTS_DIR/console.log" 2>&1 &
                         # 锁要盖住进程出现在 pidof 之前的窗口, 否则另一路会再拉起一份。
                         sleep 1
                     fi

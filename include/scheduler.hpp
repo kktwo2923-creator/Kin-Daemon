@@ -2,6 +2,8 @@
 #include <sys/eventfd.h>
 #include "RuntimeHints.hpp"
 #include <deque>
+#include <algorithm>
+#include <vector>
 #include "LibUtils.hpp"
 #include "Function.hpp"
 #include "AutoMode.hpp"
@@ -233,6 +235,11 @@ private:
     string_t lastGovernor[Config::kClusterCount];
     // 各簇 cpuinfo_max_freq(kHz) 缓存(硬件固定, 读一次): 供 FSM 给超大核簇按硬件等比缩放上限
     int      clusterHwMaxKHz_[Config::kClusterCount] = { 0, 0, 0, 0 };
+    // 各簇可用频点缓存(scaling_available_frequencies)。内核写入 scaling_max_freq 时会把
+    // 非 OPP 的请求向下对齐到最近可用频点，逐簇账本必须比较"请求对应的 OPP"而不是原始请求，
+    // 否则每次都会误报 pending。频点表在开机内不变，首次读取后缓存。
+    std::vector<int> clusterOpps_[Config::kClusterCount];
+    bool     clusterOppsLoaded_[Config::kClusterCount] = { false, false, false, false };
     // 各簇 cpuinfo_min_freq(kHz) 缓存(硬件固定, 读一次): 供风驰游戏态写硬件地板极限
     int      clusterHwMinKHz_[Config::kClusterCount] = { 0, 0, 0, 0 };
     // ── 游戏态调速器切换(AutoMode.gaming_gov, 风驰内核 hm/scx 等): 进 GAMING 换、离开还原 ──
@@ -517,7 +524,18 @@ public:
                 }
             }
             if (ok) logger.Debug("CPU簇: %d 调速器: %s", Policy, Governor.c_str());
-            else    logger.Warn("CPU簇: %d 调速器写入失败: %s (节点不可写或调速器不存在)", Policy, Governor.c_str());
+            else {
+                // 限流：同簇 60s 内只报一条。写失败每拍都会重试，不限流时一次 EBUSY
+                // 就能把 512KB 的 log.txt 轮转窗口刷满，真正的历史被挤掉。
+                static std::atomic<long> warnAt[8] = {};
+                const int slot = (cluster >= 0 && cluster < 8) ? cluster : 7;
+                const long now = (long)time(nullptr);
+                long prev = warnAt[slot].load(std::memory_order_relaxed);
+                if (now - prev >= 60 &&
+                    warnAt[slot].compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+                    logger.Warn("CPU簇: %d 调速器写入失败: %s (读或写被内核拒绝)", Policy, Governor.c_str());
+                }
+            }
             govOk = ok;
         }
 
@@ -1520,15 +1538,23 @@ public:
         // 上限交 FSM 持续写。
         if (conf.mode == "auto") {
             if (Config::AutoMode::enable) {
-                autoActive_.store(true);
+                const bool wasAuto = autoActive_.exchange(true);
+                if (!wasAuto) autoMode_.takeoverEnter("fsm");
+                else          autoMode_.takeoverMarkActive();
                 if (logMode) logger.Info("智能档已接管 (FSM 实时调频, 不挂基础档)");
                 primeAutoFsm();
+                autoMode_.takeoverMarkActive();
             } else {
                 // readConfig 已把这种组合改成 balance, 正常不会走到这里; 保留兜底以防
                 // 配置在两次读取之间变化。auto 可能停泊过核心, 先全开再套基础档。
                 const bool wasAuto = autoActive_.exchange(false);
                 logger.Warn("mode=auto 但 AutoMode.enable=false → 退回基础档 balance");
-                if (wasAuto) onlineAll();
+                if (wasAuto) {
+                    autoMode_.takeoverExit(false);
+                    onlineAll();
+                    autoMode_.takeoverSettled();
+                    autoMode_.flushTakeoverStatus(conf.mode.c_str());
+                }
                 applyWithProfile();
             }
             return;
@@ -1540,7 +1566,14 @@ public:
         // 都不会写, auto 停掉的核就永久离线。普通切档(balance→performance)不该做全开→再关
         // 的 hotplug 往返(每簇 waitClusterReady 最多 200ms)。
         const bool wasAuto = autoActive_.exchange(false);
-        if (wasAuto) onlineAll();
+        if (wasAuto) {
+            autoMode_.takeoverExit(false);
+            onlineAll();
+            autoMode_.takeoverSettled();
+        }
+        // 手动档也要把接管段刷新为 inactive：否则从 auto 切走后，App 会一直看到上一次的
+        // takeover_phase=active。启动即手动档时同样归一化，避免历史残留。
+        autoMode_.flushTakeoverStatus(conf.mode.c_str());
         if (conf.mode == "fast" && OfficialMode::enable) {
             Reset();
             return;
@@ -2351,6 +2384,39 @@ public:
         return clusterHwMinKHz_[i] > 0 ? clusterHwMinKHz_[i] : 300000;
     }
 
+    // 把请求频率对齐到本簇可用频点中"不超过请求的最大值"。内核写 scaling_max_freq 时通常
+    // 会做同样的向下对齐；逐簇账本用对齐后的值作为期望值，避免把正常的 OPP 对齐误报成 pending。
+    // 频点表首次读取后缓存(开机内不变)；读不到或为空时原样返回请求值。
+    int snapToOpp(int cluster, int khz) {
+        if (cluster < 0 || cluster >= Config::kClusterCount || khz <= 0) return khz;
+        if (!clusterOppsLoaded_[cluster]) {
+            clusterOppsLoaded_[cluster] = true;
+            const int pol = Config::Policy::CpuPolicy[cluster];
+            if (pol >= 0) {
+                char p[256];
+                FastSnprintf(p, sizeof(p),
+                             "/sys/devices/system/cpu/cpufreq/policy%d/scaling_available_frequencies", pol);
+                const string_t s = readSmallFile(p);
+                const char* q = s.c_str();
+                while (q && *q) {
+                    while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') ++q;
+                    if (!*q) break;
+                    long v = 0;
+                    bool got = false;
+                    while (*q >= '0' && *q <= '9') { v = v * 10 + (*q - '0'); ++q; got = true; }
+                    if (got && v > 0 && v < 10000000) clusterOpps_[cluster].push_back((int)v);
+                    while (*q && *q != ' ' && *q != '\t' && *q != '\n' && *q != '\r') ++q;
+                }
+                std::sort(clusterOpps_[cluster].begin(), clusterOpps_[cluster].end());
+            }
+        }
+        const std::vector<int>& v = clusterOpps_[cluster];
+        if (v.empty()) return khz;
+        auto it = std::upper_bound(v.begin(), v.end(), khz);
+        if (it == v.begin()) return v.front();
+        return *(it - 1);
+    }
+
     // FSM 直接写各簇频率上限(小核=cluster0, 大核=cluster1, 超大核=cluster2+)。governor 沿用已预置
     // 基础档的调速器(即只改频率界, 不动 governor → 簇内仍由 walt 自主调频, 契合 Kin 理念)。
     // FSM 只写【上限 scaling_max】+ governor,【不碰下限 scaling_min】(下限在 prime 时放开到 hw-min)。
@@ -2382,13 +2448,25 @@ public:
                     cap = c.maxB;   // 读不到 hw-max 则退回大核上限(至少不再放飞)
                 }
             }
-            // ROM 接管风驰游戏态时 governor 必须留空，避免 FSM 每拍写回基础 governor。
-            const string_t gov = gamingGovActive_
-                ? string_t() : resolveGovernor(i, Config::Performances::CpuGovernor[i]);
+            // FSM 每拍只写频率上限，governor 一律留空：governor 的预置/切换由
+            // 换档(applyWithProfile)、primeAutoFsm、风驰交接负责。在这里再传一次，等于
+            // 每 2s 对每个簇做一遍"读后比较+可能写"，撞上内核 EBUSY 就会把瞬态读失败
+            // 误报成"调速器写入失败"并每拍刷屏（实测一次运行 67 分钟 1343 条）。
             FastSnprintf(bmx, sizeof(bmx), "%d", cap);
-            FreqWriter(pol, string_t(), string_t(bmx), gov);   // 空下限 = 不写 scaling_min
+            FreqWriter(pol, string_t(), string_t(bmx), string_t());   // 空下限 + 空 governor
+            // 写后回读进入逐簇账本(只观测)：请求值与实际 scaling_max_freq 不一致时标 pending，
+            // 连续不一致累计 retry；回读低于请求且写入成功 → 可能是系统/温控收紧(external)。
+            char rp[256], rb[24] = {0};
+            FastSnprintf(rp, sizeof(rp),
+                         "/sys/devices/system/cpu/cpufreq/policy%d/scaling_max_freq", pol);
+            const int readback = readNodeTrim(rp, rb, sizeof(rb)) ? Fastatoi(rb) : -1;
+            autoMode_.setClusterLedger(i, cap, snapToOpp(i, cap), readback);
         }
         utils.endWriteBatch();
+        // 批次失败域位图：把日志里的 failed 节点归类成 caps/governor/gpu/cores/uclamp/sched，
+        // 供状态文件显示"这次接管哪一类没写进去"，不改变任何重试逻辑。
+        const std::string failedNodes = utils.writeBatchFailedNodes();
+        autoMode_.takeoverNoteBatch(!failedNodes.empty(), AutoModeCtl::classifyFailedMask(failedNodes));
     }
 
     // ── 风驰/系统接管游戏态: 主动写硬件极限频率(替代 FSM caps 接管) ──
@@ -2836,6 +2914,7 @@ public:
             applyAllConfig();
             Config::GameList::loadUserList();   // 用户可能刚改了 gamelist.txt
             configGeneration_.fetch_add(1, std::memory_order_release);
+            autoMode_.noteConfigApplied();      // 配置指纹换代(仅标记+落盘, 不改 alpha)
             wakeFsm();
             lastHash = h;
         } else {
@@ -2861,6 +2940,7 @@ public:
             function.ReloadFunC();
             applyAllConfig();
             configGeneration_.fetch_add(1, std::memory_order_release);
+            autoMode_.noteConfigApplied();      // 配置指纹换代(仅标记+落盘, 不改 alpha)
             wakeFsm();
             lastHash = h;
         } else {
@@ -3600,7 +3680,6 @@ public:
                     int pid = atoi(token);
                     if (pid > 0 && pid != myPid) {
                         logger.Error("Kin调度已经在运行(%s pid: %d), 当前进程(pid:%d)即将退出", name, pid, myPid);
-                        printf("\n!!! \n!!! Kin调度已经在运行(%s pid: %d), 当前进程(pid:%d)即将退出 \n!!!\n\n", name, pid, myPid);
                         exit(-1);
                     }
                     token = strtok(nullptr, " \t\n");
@@ -3609,10 +3688,12 @@ public:
         }
 
         logger.clear_log();
-        bool configOk = conf.readConfig();
+        // 先取 meta 再打横幅：保证每次启动的第一行固定是版本横幅，配置/线程日志都排在其后。
+        conf.readMeta();
         logger.Info("%s v%d · %s · 日志=%s · 构建 %s %s",
                     Meta::name.c_str(), Meta::version, Meta::author.c_str(),
                     Meta::loglevel.c_str(), __DATE__, __TIME__);
+        bool configOk = conf.readConfig();
         function.AllFunC();
         if (configOk) {
             applyCurrentMode();

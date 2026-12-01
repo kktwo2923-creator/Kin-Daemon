@@ -22,6 +22,22 @@ static void onSignal(int) {
 }
 
 int main(void) {
+#if !defined(__ANDROID__)
+    // musl/宿主构建没有 bionic 的 persist.sys.timezone 回退：TZ 未设置时 localtime() 落在 UTC，
+    // 夜间自学窗口(01:15→09:08)、时段桶、日志时间戳会整体偏 8 小时。
+    // 正式 NDK(bionic) 构建不走这里，行为不变；本地 musl 产物用 KIN_TZ 或默认 CST-8。
+    if (!getenv("TZ")) setenv("TZ", getenv("KIN_TZ") ? getenv("KIN_TZ") : "CST-8", 1);
+    tzset();
+#endif
+    // 主日志由 Logger 直接写 log.txt(带时间戳、单行原子)；stdout/stderr 分流到 console.log，
+    // 避免任何裸 printf/fprintf(底层写入诊断等)混进主日志，造成"无时间戳行 + 顺序错乱"。
+    // 追加模式保留上一次退出/崩溃信息；/sdcard 尚未就绪时静默跳过。
+    if (FILE* cf = fopen("/sdcard/Android/Kin/console.log", "a")) {
+        (void)dup2(fileno(cf), STDOUT_FILENO);
+        (void)dup2(fileno(cf), STDERR_FILENO);
+        fclose(cf);
+    }
+
     signal(SIGTERM, onSignal);
     signal(SIGINT,  onSignal);
     // 指标推流向已断开的 App 客户端 write 会触发 SIGPIPE, 默认会杀掉进程; 忽略之, 让 write 返回 EPIPE。

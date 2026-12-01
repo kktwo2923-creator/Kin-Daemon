@@ -1,5 +1,14 @@
 # 变更记录
 
+## 261201 · 借鉴 RQ 的观测层与日志规范
+- 新增 `include/ModelMeta.hpp`：学习模型来源(new/continued/config_reset/integrity_reset)、代际、配置指纹(64 位 FNV-1a)、持久化结果；`AutoMode` 输出 `model_origin/model_generation/model_config_hash/model_persist/model_persist_errno/model_samples`。
+- 新增接管事务视图：`takeover_phase/seq/reject_count/last_result/failed_mask/owner`，进入/退出 auto 与每次写批次均有接入；退出后由 `flushTakeoverStatus()` 只刷新接管段，避免 App 看到永远 active 的旧快照。
+- 新增逐簇上限账本：按 `scaling_available_frequencies` 把请求对齐到期望 OPP 再比较回读，输出 `policyN_request/expected/readback/pending/retry/write_ok/offline/external` 与 `cluster_ledger_seq`；整簇离线不计 pending、不累计 retry。
+- 新增 `include/LaunchHabit.hpp`（纯模块，尚未接入 LaunchBoost）：24 条定长环、30 天保鲜、中位数/P90、预留上限 3000ms，样本 <8 时启用 2×median 保护。
+- 日志规范：Logger 改为进程内共享锁（此前 JsonConfig/Schedule/Function/MetricsServer 各持一把，写同一文件会出现时间倒序与交错）；新增时间单调钳制；`JsonConfig` 的裸 `fprintf` 改为 Logger；守护 stdout/stderr 分流到 `console.log`；启动横幅固定为首行（新增 `readMeta()`）。
+- 沿用今日早间热修复：节点读失败(EBUSY 等)不再误判为写入失败、FSM 每拍不再重写 governor、宿主 musl 构建补 TZ 兜底。
+- 测试：新增 `test_model_meta`(68 断言)、`test_launch_habit`(131 断言)，CTest 40/40 通过；`docs/rq-borrow-p0.md` 记录本批范围与未做项。
+
 ## 261110 · 审查修复
 - `magisk/service.sh` 开机 mode.txt 五档归一化（非法→balance）。
 - `build_pack.py` 去掉 tweetnacl 编译/链接（与 CMake 一致）。

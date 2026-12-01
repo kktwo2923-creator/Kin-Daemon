@@ -43,6 +43,37 @@ The additional policy keys are schema-2 diagnostics; legacy `resolved=fsm` and `
 
 The App must show `stale` when `timestamp` is older than its freshness threshold and must not label stale data as a successful live write.
 
+### Schema-2 观测扩展（接管事务 / 模型元数据 / 逐簇账本）
+
+以下键是**只读观测**，不参与调频决策，也不改变任何写入顺序；旧 App 可忽略。
+
+| Key | Unit | Meaning |
+| --- | --- | --- |
+| `takeover_phase` | token | `inactive` / `checking` / `active` / `restoring`。描述自动接管当前处于哪个阶段，不是硬件状态。 |
+| `takeover_seq` | integer | 接管事务序号；每次进入或退出 auto 递增，用于识别状态文件是否来自新一轮接管。 |
+| `takeover_reject_count` | integer | 累计"写批次存在失败节点"的次数。它是守护侧写入结果计数，不代表内核拒绝原因。 |
+| `takeover_last_result` | token | `checking` / `active` / `write_ok` / `write_failed` / `restoring` / `restore_pending` / `idle` / `none`。 |
+| `takeover_failed_mask` | bitmask | 上一批失败节点按资源域归类：bit0 CPU 频率上限、bit1 governor/参数、bit2 GPU、bit3 核心在线、bit4 uclamp、bit5 `/proc/sys`。0=上一批无失败。 |
+| `takeover_owner` | string | 当前接管来源（`fsm` / `none`）。 |
+| `model_origin` | token | `new` / `continued` / `config_reset` / `integrity_reset` / `unknown`：本代学习模型是怎么开始的。 |
+| `model_generation` | integer | 学习模型代际，配置指纹变化时递增。 |
+| `model_config_hash` | hex | 学习相关配置的 64 位 FNV-1a 指纹（热阈值、学习率、会话权重、时段/夜间/低电、探索、FSM 覆盖、簇拓扑）。 |
+| `model_persist` | token | `ok` / `failed`：最近一次学习状态落盘结果。 |
+| `model_persist_errno` | integer | 落盘失败时的 errno；成功为 0。 |
+| `model_samples` | integer | 本代累计会话样本数（饱和计数）。样本数不代表效果评分。 |
+| `policy<N>_cluster` | integer | 该 policy 对应的内部簇序号。 |
+| `policy<N>_request_khz` | kHz | 本拍请求写入 `scaling_max_freq` 的值（-1=本拍未写）。 |
+| `policy<N>_expected_khz` | kHz | 请求值按本簇 `scaling_available_frequencies` 向下对齐后的期望频点（内核通常把非 OPP 请求落到较低档，这是正常行为）。 |
+| `policy<N>_readback_khz` | kHz | 写后立即回读的 `scaling_max_freq`（-1=读失败/簇离线）。 |
+| `policy<N>_pending` | 0/1 | 回读与**期望 OPP** 不一致。1 表示尚未确认，不代表失败。 |
+| `policy<N>_retry` | integer | 连续未确认次数；回读一致即清零。 |
+| `policy<N>_write_ok` | 0/1 | 回读值等于期望 OPP。 |
+| `policy<N>_offline` | 0/1 | 该簇整簇离线（`affected_cpus` 为空），本轮没有可写对象；离线时 `pending` 恒为 0、`retry` 不累计。 |
+| `policy<N>_external` | 0/1 | 回读低于期望 OPP，可能被系统/温控/其他模块收紧。 |
+| `cluster_ledger_seq` | integer | 账本更新序号；用于判断两个快照之间账本是否变化。 |
+
+`takeover_failed_mask` 只描述**上一批写入结果**，不是恢复位图；恢复是否完成仍以 `restore_*` 账本与后续读取为准。
+
 ## capabilities keys
 
 Capability keys use `<name>_exists=0|1`, with optional `<name>_reason` and resource-specific values such as `_max_khz` and `_min_khz`. The daemon probes nodes read-only. `node_missing`, `permission_denied`, and `read_failed` are informational reasons only.

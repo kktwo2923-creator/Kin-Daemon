@@ -234,6 +234,15 @@ if(BUILD_TESTING AND NOT ANDROID)
     target_include_directories(kin_test_freq_write_order PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME kin_freq_write_order COMMAND kin_test_freq_write_order)
 
+    # 模型元数据(来源/代际/配置指纹/持久化)与启动习惯学习: 纯头文件, 无 Android 依赖。
+    add_executable(kin_test_model_meta tests/test_model_meta.cpp)
+    target_include_directories(kin_test_model_meta PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME kin_model_meta COMMAND kin_test_model_meta)
+
+    add_executable(kin_test_launch_habit tests/test_launch_habit.cpp)
+    target_include_directories(kin_test_launch_habit PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME kin_launch_habit COMMAND kin_test_launch_habit)
+
     if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
         find_package(Python3 REQUIRED COMPONENTS Interpreter)
         add_test(NAME kin_build_pack

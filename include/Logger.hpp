@@ -12,7 +12,11 @@ private:
 
     LOG_LEVEL logLevel_ = LOG_LEVEL::INFO;  // 默认 INFO(对齐 MW_CpuTurboScheduler: 开箱即有日志);
                                             // config meta.loglevel 可改 DEBUG/INFO/WARN/ERROR/OFF
-    mutex logPrintMutex;
+    // 同一进程内多个 Logger 实例(JsonConfig / Schedule / Function / MetricsServer / main)
+    // 必须共用一把锁：各持一把锁时，两个实例会并发写同一文件，出现时间戳倒退与半行拼接。
+    inline static std::mutex logPrintMutex;
+    // 时间单调保证：系统时钟回拨(NTP 校时/手动改时间)时，日志时间不倒退。
+    inline static time_t logLastSec = 0;
 public:
     void Debug(const char* message) {
         Log(LOG_LEVEL::DEBUG, message);
@@ -110,6 +114,9 @@ private:
     int getCurrentTimeStr(char* buf, size_t size) {
         if (size == 0) return 0;
         time_t now = time(nullptr);
+        // 调用方已持 logPrintMutex：这里读写 logLastSec 是串行的。
+        if (now < logLastSec) now = logLastSec;
+        else                  logLastSec = now;
         struct tm lt;
         // localtime() 可能返回 NULL(异常 TZ/时间)→ strftime(NULL) 是 UB/崩溃。
         // 用线程安全的 localtime_r 并对失败兜底, 这是每条日志的热路径。
