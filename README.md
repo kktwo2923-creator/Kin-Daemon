@@ -80,8 +80,8 @@ export ANDROID_NDK=/path/to/android-ndk   # 未设置时 build.sh 会直接报�
 python build_pack.py pack   # 与 magisk/ 模块源打包成可刷入的 zip(output/ 下)
 ```
 
-`build.sh` 读取 `BUILD_TYPE`(默认 Release)与 `ANDROID_PLATFORM`(默认 android-29)。
-仓库根目录的 `Kinetic` 是预编译二进制,`pack` 会直接用它;自己改过源码请先跑 `build.sh`。
+`build.sh` 读取 `BUILD_TYPE`（默认 Release）与 `ANDROID_PLATFORM`（默认 android-29）。
+仓库根目录的 `Kinetic` 是预编译快照；`pack` 只读 `output/Kinetic`。若只执行了 `build.sh`，先将 `output/arm64-v8a/Kinetic` 复制到 `output/Kinetic` 再打包。
 
 ## 快速上手
 

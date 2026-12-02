@@ -4,6 +4,7 @@
 #include <fstream>
 #include <string>
 #include <cstring>
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
@@ -286,8 +287,7 @@ namespace Config {
         // 历史: 用户曾因 auto 误关 CPU7 强烈不满, 故此项默认 false; 关则下方 cores[] 一律忽略=全核在线。
         inline bool     app_policy_core_enable = false;
         // cores[8]: 该类别每颗物理 CPU 期望在线态, 下标=cpu0..7, 1=在线 0=停泊。默认全 1=不关核。
-        // 仅当 app_policy_core_enable=true 且命中【非 game/非 undefined】类别时生效; 且受硬护栏约束
-        // (永不关 cpu0、永不关整簇), 见 scheduler.hpp desiredOnlineForCat()。
+        // 仅在关核开关开启且命中普通应用类别时生效。永不关 cpu0；非首簇可整簇停泊，见 corePlan()。
         struct CatPolicy { int maxPctL; int maxPctB; int gpuPct; int cores[kCoreCount]; };
         inline constexpr int kCatPolicyCount = 9;
         // 内置默认; 可被 config.json 的 AutoMode.app_policy 逐类别覆盖(见 JsonConfig::parseFunction)。
@@ -324,6 +324,24 @@ namespace Config {
         };
         inline CatPolicy catPolicy(int category) {
             return catPolicyTable[(category >= 0 && category <= 7) ? category : 8];
+        }
+
+        inline std::array<int, kCoreCount> corePlan(int category, bool criticalPower) {
+            std::array<int, kCoreCount> online;
+            online.fill(1);
+            if (app_policy_enable && app_policy_core_enable && category >= 1 && category <= 7) {
+                const auto policy = catPolicy(category);
+                for (int i = 1; i < kCoreCount; ++i) online[i] = (policy.cores[i] != 0);
+            }
+            // 功率保护独立于场景。只停泊非首簇，永不关闭 cpu0。
+            const int firstBig = Policy::CpuPolicy[1];
+            if (criticalPower && firstBig > 0 && firstBig < kCoreCount) {
+                int end = kCoreCount;
+                for (const int first : Policy::CpuPolicy)
+                    if (first > firstBig && first < end) end = first;
+                for (int i = firstBig; i < end; ++i) online[i] = 0;
+            }
+            return online;
         }
 
         // ── auto 模式按 FSM 状态的频率/GPU 上限覆盖层(config.json 的 AutoMode.fsm_policy) ──
@@ -453,10 +471,16 @@ namespace Config {
             return *pattern == '\0';
         }
 
-        inline bool isBlacklisted(const char* pkg) {
+        inline bool isBlacklisted(const char* pkg, std::string* matchedRule = nullptr) {
+            if (matchedRule) matchedRule->clear();
+            if (!pkg || !*pkg) return false;
             std::lock_guard<std::recursive_mutex> lk(profileMtx);
             for (int i = 0; i < blacklistCount; i++) {
-                if (matchPackage(packageBlacklist[i].c_str(), pkg)) return true;
+                const char* pattern = packageBlacklist[i].c_str();
+                if (matchPackage(pattern, pkg)) {
+                    if (matchedRule) *matchedRule = pattern;
+                    return true;
+                }
             }
             return false;
         }

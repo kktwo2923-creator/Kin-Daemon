@@ -154,6 +154,11 @@ if(BUILD_TESTING AND NOT ANDROID)
     add_test(NAME kin_foreground_cache COMMAND kin_test_foreground_cache)
     set_tests_properties(kin_foreground_cache PROPERTIES TIMEOUT 10)
 
+    add_executable(kin_test_foreground_observation tests/test_foreground_observation.cpp)
+    target_include_directories(kin_test_foreground_observation PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(kin_test_foreground_observation PRIVATE Threads::Threads)
+    add_test(NAME kin_foreground_observation COMMAND kin_test_foreground_observation)
+
     add_executable(kin_test_gamelist tests/test_gamelist.cpp)
     target_include_directories(kin_test_gamelist PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME kin_gamelist COMMAND kin_test_gamelist)

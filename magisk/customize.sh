@@ -209,33 +209,44 @@ install_cts_apk() {
         return 1
     fi
 
-    ui_print "[INFO] 安装内置 Kin 控制 APP..."
-
-    # Never uninstall an existing App: its private data may not be backed up.
-
-    if command -v pm >/dev/null 2>&1; then
-        local size result
-        size=$(wc -c < "$APK")
-        result=$(pm install -r -d -S "$size" < "$APK" 2>&1) \
-            || result=$(pm install -r -d "$APK" 2>&1)
-        if echo "$result" | grep -qi "Success"; then
-            ui_print "  ✓ Kin.apk 安装成功"
-            rm -f "$MODPATH/.kin_apk_pending" "$MODPATH/Kin_pending.apk" 2>/dev/null
-            return 0
-        fi
-        # Signature conflicts require an explicit user decision, not data deletion.
-        if echo "$result" | grep -qiE "SIGNATURE|INSTALL_FAILED_UPDATE_INCOMPATIBLE|INCONSISTENT_CERTIFICATES|signatures do not match"; then
-            ui_print "  签名不一致，保留原 App 和数据，请手动处理。"
-            return 1
-        fi
-        ui_print "  ⚠️ 当前环境安装失败,改为开机后重试"
-    else
-        ui_print "  ℹ pm 不可用(recovery 环境),改为开机后安装"
+    local packages pkg size result
+    # 模块 OTA 与 App 更新独立：保留已装 App，包括同 versionCode 的测试构建。
+    if packages=$(pm list packages --user 0 com.ktwo.kin 2>/dev/null); then
+        for pkg in $packages; do
+            if [ "$pkg" = 'package:com.ktwo.kin' ]; then
+                ui_print "  ✓ 保留已安装的 Kin App 和数据"
+                rm -f "$MODPATH/.kin_apk_pending" "$MODPATH/Kin_pending.apk" 2>/dev/null
+                return 0
+            fi
+        done
+        ui_print "[INFO] 首次安装内置 Kin 控制 APP..."
+        size=$(wc -c < "$APK") || return 1
+        # -R 由包管理器拒绝覆盖，即使在查询与安装之间有人装入了 App。
+        result=$(pm install -R --user 0 -S "$size" - < "$APK" 2>&1) \
+            || result=$(pm install -R --user 0 "$APK" 2>&1)
+        case "$result" in
+            Success|*INSTALL_FAILED_ALREADY_EXISTS*)
+                ui_print "  ✓ Kin App 已就绪，保留已有数据"
+                rm -f "$MODPATH/.kin_apk_pending" "$MODPATH/Kin_pending.apk" 2>/dev/null
+                return 0
+                ;;
+            *INSTALL_FAILED_UPDATE_INCOMPATIBLE*|*INCONSISTENT_CERTIFICATES*|*'signatures do not match'*)
+                ui_print "  签名不一致，保留原 App 和数据。"
+                return 1
+                ;;
+        esac
     fi
 
-    cp -af "$APK" "$MODPATH/Kin_pending.apk" 2>/dev/null
-    touch "$MODPATH/.kin_apk_pending"
-    ui_print "  ✓ 已排队,重启后自动安装"
+    local pending="$MODPATH/Kin_pending.apk"
+    if [ ! -s "$pending" ] || [ ! -f "$MODPATH/.kin_apk_pending" ]; then
+        if ! cp -f "$APK" "$pending.tmp" || ! mv -f "$pending.tmp" "$pending" || \
+           ! touch "$MODPATH/.kin_apk_pending"; then
+            rm -f "$pending.tmp" 2>/dev/null
+            ui_print "  ⚠️ 未能排队安装 Kin App"
+            return 1
+        fi
+    fi
+    ui_print "  ✓ 已排队，重启后尝试首次安装"
     return 0
 }
 

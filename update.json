@@ -1,6 +1,6 @@
 {
-  "version": "261104",
-  "versionCode": 261104,
-  "zipUrl": "https://ktwo.top:8443/downloads/Kin-v3.2-20261104.zip",
-  "changelog": "由 build_pack.py 打包时重新生成(勿手改); 此文件仅为仓库占位"
+  "version": "261203",
+  "versionCode": 261203,
+  "zipUrl": "https://ktwo.top:8443/ota/dl/kin/OnePlus%20V%20Pro%20261203.zip",
+  "changelog": "261203：前台快刷、黑名单命中日志与上一场景恢复；保留已安装的 Kin App。"
 }

@@ -69,6 +69,75 @@ class ModuleRegressionTests(unittest.TestCase):
         source = (ROOT / "magisk/customize.sh").read_text(encoding="utf-8")
         self.assertNotIn("pm uninstall", source)
 
+    def test_bundled_apk_is_only_for_first_install(self):
+        customize = (ROOT / "magisk/customize.sh").read_text(encoding="utf-8")
+        service = (ROOT / "magisk/service.sh").read_text(encoding="utf-8")
+        functions = ""
+        for source, name in ((customize, "install_cts_apk"), (service, "retry_pending_kin_apk")):
+            start = source.index(name + "() {")
+            functions += source[start:source.index("\n}\n", start) + 3] + "\n"
+        script = r'''
+set -eu
+MODPATH="$1"
+MODDIR="$1"
+ui_print() { :; }
+log_msg() { :; }
+pm() {
+    case "$1 $2" in
+        'list packages')
+            case "$state" in
+                unavailable) return 1 ;;
+                installed) printf 'package:com.ktwo.kin\n' ;;
+                *) printf 'package:com.ktwo.kin.other\n' ;;
+            esac
+            ;;
+        'install -R')
+            printf 'install\n' >> "$MODDIR/calls"
+            [ "$state" = absent ] || { echo 'Failure [TEMPORARY]'; return 1; }
+            echo Success
+            ;;
+        *) exit 88 ;;
+    esac
+}
+pending="$MODDIR/Kin_pending.apk"
+marker="$MODDIR/.kin_apk_pending"
+case "$2" in
+    installed)
+        state=installed
+        install_cts_apk
+        touch "$marker"; cp "$MODDIR/Kin.apk" "$pending"
+        retry_pending_kin_apk
+        test ! -e "$MODDIR/calls" && test ! -e "$marker" && test ! -e "$pending"
+        ;;
+    fresh)
+        state=absent
+        install_cts_apk
+        test "$(cat "$MODDIR/calls")" = install && test ! -e "$marker"
+        ;;
+    queued)
+        state=unavailable
+        install_cts_apk
+        test -f "$marker" && test -s "$pending" && test ! -e "$MODDIR/calls"
+        if retry_pending_kin_apk; then exit 89; fi
+        test -f "$marker" && test -s "$pending"
+        state=absent
+        retry_pending_kin_apk
+        retry_pending_kin_apk
+        test "$(cat "$MODDIR/calls")" = install && test ! -e "$marker" && test ! -e "$pending"
+        ;;
+    copy_failure)
+        state=unavailable
+        cp() { return 1; }
+        if install_cts_apk; then exit 90; fi
+        test ! -e "$marker" && test ! -e "$pending"
+        ;;
+esac
+'''
+        for case in ("installed", "fresh", "queued", "copy_failure"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                (Path(temp) / "Kin.apk").write_bytes(b"fixture APK")
+                subprocess.run(["bash", "-c", functions + script, "test", temp, case], check=True)
+
     def test_uninstaller_preserves_user_data_and_other_modules(self):
         source = (ROOT / "magisk/uninstall.sh").read_text(encoding="utf-8")
         self.assertNotIn("rm -rf", source)

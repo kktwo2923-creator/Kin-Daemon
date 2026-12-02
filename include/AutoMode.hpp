@@ -532,8 +532,13 @@ public:
             struct timespec ts;
             clock_gettime(CLOCK_MONOTONIC, &ts);
             const long nowMs = ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
-            if (nowMs - lastFsmStatusMs_ < 950) return;
+            const bool foregroundChanged = curAppName_ != publishedFgName_ ||
+                curFgSource_ != publishedFgSource_ || curAppCategory_ != publishedFgCategory_;
+            if (!foregroundChanged && nowMs - lastFsmStatusMs_ < 950) return;
             lastFsmStatusMs_ = nowMs;
+            publishedFgName_ = curAppName_;
+            publishedFgSource_ = curFgSource_;
+            publishedFgCategory_ = curAppCategory_;
         }
         char buf[832];
         const int bucket = clampi(m.bucket, 0, 11);
@@ -1630,6 +1635,8 @@ private:
     std::string curAppName_;
     std::string curFgSource_ = "unknown";
     int curAppCategory_ = -1;
+    std::string publishedFgName_, publishedFgSource_;
+    int publishedFgCategory_ = -2;
     static constexpr int kFdSlots = 21;   // slot 0-15 见各读取函数; slot 16 FAS measured_fps; slot 17 headroom; slot 18 皮肤/外壳温; slot 19 加权负载 /proc/stat; slot 20 PSI
     int  cachedFd_[kFdSlots];
     const char* gpuPath_ = nullptr;

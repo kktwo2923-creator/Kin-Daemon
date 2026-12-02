@@ -3,6 +3,8 @@
 #include <iostream>
 #include <fstream>
 #include <cstring>
+#include <climits>
+#include <cstdlib>
 #include <thread>
 #include <string>
 #include <vector>
@@ -32,6 +34,7 @@
 #include "WindowFocus.hpp"
 #include "NodeValue.hpp"
 #include "ForegroundCache.hpp"
+#include "ForegroundObservation.hpp"
 #include "PresenceCache.hpp"
 #include "WriteStatus.hpp"
 
@@ -229,7 +232,7 @@ public:
         return false;
     }
 
-    void WriteInt(const char* path, int value) noexcept {
+    bool WriteInt(const char* path, int value) noexcept {
         auto fd = open(path, O_WRONLY);
         // 旧实现: 打不开就 chmod 0666 再试。守护本身 root, 这对它没有帮助,
         // 却会把内核节点交给任意非特权 App 写(通篇检测 #10)。失败只记录, 不改权限。
@@ -240,7 +243,7 @@ public:
                 lastWarnMs.store(now);
                 fprintf(stderr, "Kin: open(O_WRONLY) failed %s errno=%d\n", path, errno);
             }
-            return;
+            return false;
         }
         char tmp[16];
         auto len = FastSnprintf(tmp, sizeof(tmp), "%d", value);
@@ -254,6 +257,7 @@ public:
             }
         }
         close(fd);
+        return n == len;
     }
 
     void popenShell(const char* cmd, char* buf, size_t buf_size) {
@@ -266,69 +270,62 @@ public:
     }
 
     string getTopAppFast() {
-        // cpuset 读取仍需访问 /proc/<pid>/cmdline；短 TTL 防止 FSM/事件线程
-        // 在同一前台切换期间重复扫描。缓存空结果也避免错误路径形成扫描风暴。
-        {
-            std::lock_guard<std::mutex> lk(topAppFastMtx_);
-            if (topAppFastCached_ &&
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - topAppFastAt_).count() < 300)
-                return topAppFastValue_;
-        }
-        // 候选 cpuset 路径(不同 Android 版本/cgroup 布局)。
-        // cgroup.procs(进程 PID)优先于 tasks(线程 TID): top-app 下每个 App 有几十~上百线程,
-        // 按 tasks 枚举会对同一进程的每个 TID 都 open /proc/<tid>/cmdline —— 每 tick 最大 syscall 源。
-        // 按 procs 枚举每进程仅一次, 结果相同(同进程所有线程 cmdline 一致), syscall 数量降一个量级。
-        static const char* taskPaths[] = {
-            "/dev/cpuset/top-app/cgroup.procs",
-            "/dev/cpuset/top-app/tasks",
-        };
-        for (const char* tp : taskPaths) {
-            int fd = open(tp, O_RDONLY);
-            if (fd < 0) continue;
-            char buf[4096];
-            ssize_t n = read(fd, buf, sizeof(buf) - 1);
-            close(fd);
-            if (n <= 0) continue;
-            buf[n] = '\0';
-
-            string best;
-            char* save = nullptr;
-            for (char* tok = strtok_r(buf, "\n", &save); tok; tok = strtok_r(nullptr, "\n", &save)) {
-                int pid = atoi(tok);
-                if (pid <= 0) continue;
-                char cmdPath[64];
-                snprintf(cmdPath, sizeof(cmdPath), "/proc/%d/cmdline", pid);
-                int cfd = open(cmdPath, O_RDONLY);
-                if (cfd < 0) continue;
-                char cmd[256] = { 0 };
-                ssize_t cn = read(cfd, cmd, sizeof(cmd) - 1);
-                close(cfd);
-                if (cn <= 0) continue;
-                cmd[cn] = '\0';
-                // 去掉 ":xxx" 子进程后缀
-                char* colon = strchr(cmd, ':');
-                if (colon) *colon = '\0';
-                if (strchr(cmd, '.') && !strchr(cmd, '/'))
-                    best = cmd;
-            }
-            if (!best.empty()) {
-                std::lock_guard<std::mutex> lk(topAppFastMtx_);
-                topAppFastValue_ = best;
-                topAppFastAt_ = std::chrono::steady_clock::now();
-                topAppFastCached_ = true;
-                return best;
-            }
-        }
-        {
-            std::lock_guard<std::mutex> lk(topAppFastMtx_);
-            topAppFastValue_.clear();
-            topAppFastAt_ = std::chrono::steady_clock::now();
-            topAppFastCached_ = true;
-        }
-        return "";
+        using Clock = std::chrono::steady_clock;
+        using Ms = std::chrono::milliseconds;
+        std::lock_guard<std::mutex> lk(topAppFastMtx_);
+        if (topAppFastCached_ && Clock::now() - topAppFastAt_ < Ms(150)) return topAppFastValue_;
+        topAppFastValue_ = scanTopApp();
+        topAppFastAt_ = Clock::now();
+        topAppFastCached_ = true;
+        return topAppFastValue_;
     }
 
+private:
+    static string scanTopApp() {
+        constexpr const char* paths[] = {"/dev/cpuset/top-app/cgroup.procs", "/dev/cpuset/top-app/tasks"};
+        for (const char* path : paths) {
+            const int fd = open(path, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            // 若列表截断，不能把碰巧出现在前半段的单个包认定为唯一候选。
+            char pids[8192];
+            size_t used = 0;
+            while (used < sizeof(pids) - 1) {
+                const auto n = read(fd, pids + used, sizeof(pids) - 1 - used);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) { if (n < 0) used = 0; break; }
+                used += static_cast<size_t>(n);
+            }
+            close(fd);
+            if (used == 0) continue;
+            if (used == sizeof(pids) - 1) return {};
+            pids[used] = '\0';
+            kin::TopAppCandidates candidates;
+            char* save = nullptr;
+            for (char* entry = strtok_r(pids, "\n", &save); entry; entry = strtok_r(nullptr, "\n", &save)) {
+                char* end = nullptr;
+                const long pid = std::strtol(entry, &end, 10);
+                if (end == entry || *end || pid <= 0 || pid > INT_MAX) continue;
+                char proc[64];
+                snprintf(proc, sizeof(proc), "/proc/%ld/cmdline", pid);
+                const int cfd = open(proc, O_RDONLY | O_CLOEXEC);
+                if (cfd < 0) continue;
+                char name[256];
+                const auto n = read(cfd, name, sizeof(name));
+                close(cfd);
+                if (n <= 0) continue;
+                const std::string_view cmd(name, static_cast<size_t>(n));
+                const auto nul = cmd.find('\0');
+                if (nul == cmd.npos && n == static_cast<ssize_t>(sizeof(name))) continue;
+                candidates.add(cmd.substr(0, nul));
+                if (candidates.ambiguous()) return {};
+            }
+            // tasks 仅用于 procs 节点不可用/空，不可把同组的辅助线程当成第二票。
+            return candidates.package();
+        }
+        return {};
+    }
+
+public:
     // 判断包名是否仍在 top-app cpuset：小窗盖住游戏时游戏进程通常仍留在 top-app
     bool isPackageInTopApp(const char* pkg) {
         if (!pkg || !*pkg) return false;

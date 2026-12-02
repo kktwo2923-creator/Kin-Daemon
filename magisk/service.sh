@@ -54,7 +54,37 @@ wait_until_login() {
     fi
 }
 
-wait_boot_completed || log_msg "开机等待超时"
+# Recovery 安装失败时仅重试本模块的待装 APK，不覆盖用户后来装入的版本。
+retry_pending_kin_apk() {
+    local marker="$MODDIR/.kin_apk_pending" apk="$MODDIR/Kin_pending.apk"
+    [ -f "$marker" ] && [ -s "$apk" ] || return 0
+    local packages pkg size result
+    packages=$(pm list packages --user 0 com.ktwo.kin 2>/dev/null) || return 1
+    for pkg in $packages; do
+        if [ "$pkg" = 'package:com.ktwo.kin' ]; then
+            rm -f "$marker" "$apk"
+            return 0
+        fi
+    done
+    size=$(wc -c < "$apk") || return 1
+    result=$(pm install -R --user 0 -S "$size" - < "$apk" 2>&1) \
+        || result=$(pm install -R --user 0 "$apk" 2>&1)
+    case "$result" in
+        Success|*INSTALL_FAILED_ALREADY_EXISTS*)
+            rm -f "$marker" "$apk"
+            log_msg "Kin App 已就绪，保留已有数据"
+            ;;
+        *) log_msg "Kin App 首装未完成，保留开机安装队列"; return 1 ;;
+    esac
+}
+
+if wait_boot_completed; then
+    if [ -f "$MODDIR/.kin_apk_pending" ]; then
+        (retry_pending_kin_apk) &
+    fi
+else
+    log_msg "开机等待超时"
+fi
 
 verify_status() {
     local MY_MODEL="[$(getprop ro.product.model)]"

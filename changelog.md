@@ -1,5 +1,10 @@
 # 变更记录
 
+## 261203 · 前台黑名单与场景退出
+- 确认命中黑名单后，不沿用前一个应用的限频、停核或游戏保活；自动档恢复普通负载调度，临界功率和温控保护仍生效。手动档释放画像，识别到正常前台后重新应用对应档位。
+- `log.txt` 新增去重的「命中黑名单」记录，显示包名、匹配规则和来源。
+- 保留无障碍推送优先级，拒绝过期推送和多候选 cpuset 猜测。亮屏时每 500ms 轻量复核，事件提前触发；只有前台变化才提前重算调度。
+
 ## 261201 · 借鉴 RQ 的观测层与日志规范
 - 新增 `include/ModelMeta.hpp`：学习模型来源(new/continued/config_reset/integrity_reset)、代际、配置指纹(64 位 FNV-1a)、持久化结果；`AutoMode` 输出 `model_origin/model_generation/model_config_hash/model_persist/model_persist_errno/model_samples`。
 - 新增接管事务视图：`takeover_phase/seq/reject_count/last_result/failed_mask/owner`，进入/退出 auto 与每次写批次均有接入；退出后由 `flushTakeoverStatus()` 只刷新接管段，避免 App 看到永远 active 的旧快照。

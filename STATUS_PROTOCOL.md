@@ -29,7 +29,8 @@ Existing keys retain their historical meaning. The App parser accepts the follow
 | `last_write_nodes` | string | Per-node tally of the last FSM CPU write batch (`total=,written=,unchanged=,failed=`, plus `unknown=`/`dropped=` when non-zero). Absent when the batch recorded no node path, or when Fengchi takeover skipped the batch. Counts daemon writer results, not kernel acceptance. |
 | `last_write_failed` | string | Comma-separated node paths that failed in that batch, at most 4, sanitized to path-safe characters. Absent when nothing failed. |
 | `battery_state` | token | `disabled`, `charging`, `normal`, `low`, `critical`, `unknown`, or `low_held_unknown`; describes the actual low-battery hysteresis used for alpha |
-| `foreground_package` / `foreground_category` | string | Daemon's last verified foreground app and category; absent means unavailable |
+| `foreground_package` / `foreground_category` | string / integer | Foreground app accepted for policy and its category; empty package / `-1` on an accepted blacklist hit or unknown foreground |
+| `foreground_source` | token | `accessibility`, `top_app_cpuset`, `accessibility_blacklist`, `top_app_cpuset_blacklist`, `screen_off`, or `unknown`; blacklist sources are explicit hits, not missing samples |
 | `bucket` | integer | Smart bucket 0..11 |
 | `daypart` | integer | Smart day-part index |
 | `alpha` / `alpha_raw` | x1000 | Smart power-saving tendency and raw bucket value |

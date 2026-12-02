@@ -48,7 +48,12 @@ public:
     //   确认(上游 V64); 热升档不受影响 —— 不确定只该买到延迟, 不该买到安全。
     bool update(int gpuPct, float load1, int tempC, int screenOn, int cpuBusy = -1, bool gameHint = false,
                 int currentMa = -1, bool charging = false, bool fgNotGame = false,
-                bool thermalDisputed = false) {
+                bool thermalDisputed = false, bool foregroundBlocked = false) {
+        if (foregroundBlocked) {
+            gameHint = false;
+            fgNotGame = true;
+            gamingStreak_ = 0;
+        }
         if (!hwProbed_) probeHwmax();
         const State prev = state_;
         const long now = nowSec();
@@ -84,6 +89,11 @@ public:
         bool thermalToSustained = false;
         const State d = desired(gpuPct, load1, screenOn, tempC, cpuS, gameHint,
                                 currentMa, charging, warmupActive, thermalToSustained, fgNotGame);
+        // 黑名单是确认离场，不受旧游戏的 25s 驻留约束；目标仍按本拍负载和温度计算。
+        if (foregroundBlocked) {
+            gamingStreak_ = 0;
+            if (state_ == GAMING) { enter(d, now); return logFlip(prev); }
+        }
 
         // 前台已知游戏 → 即时进入 GAMING(兑现 desired()「直接判 GAMING」的设计承诺), 跳过升档窗口确认。
         // 仅作用于上行进入 GAMING(gameHint 是用户配置的显式信号, 稳定不抖); 退出 GAMING 仍走

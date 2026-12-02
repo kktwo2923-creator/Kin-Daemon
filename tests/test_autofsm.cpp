@@ -125,6 +125,20 @@ int main() {
         if (n != 3) { std::printf("FAIL thermal escalation slowed by dispute: %d\n", n); return 12; }
     }
 
-    std::puts("PASS autofsm: pair confirm window, gaming package gate, hint priority, disputed sensor");
+    // 明确的黑名单优先于旧游戏提示，不等驻留，也不跳过当前温控判断。
+    {
+        AutoFsm fsm(logger);
+        Tick game; game.gameHint = true;
+        step(fsm, game);
+        if (fsm.state() != AutoFsm::GAMING) return 13;
+        fsm.update(95, 1.0f, 75, 1, 90, true, -1, false, false, false, true);
+        if (fsm.state() != AutoFsm::SUSTAINED) return 14;
+        for (int i = 0; i < 12; ++i) {
+            fsm.update(95, 1.0f, 35, 1, 20, true, -1, false, false, false, true);
+            if (fsm.state() == AutoFsm::GAMING) return 15;
+        }
+    }
+
+    std::puts("PASS autofsm: confirmation windows, game hints, thermal guards and blacklist exit");
     return 0;
 }

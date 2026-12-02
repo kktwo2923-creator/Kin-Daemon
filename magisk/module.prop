@@ -1,8 +1,8 @@
 id=Kin
 name=OnePlus V Pro
-versionCode=261129
-version=261129
+versionCode=261203
+version=261203
 author=Ktwo
-description=OnePlus V Pro 261110 多 SoC 智能动态调度模块（App 输入卡密激活）
+description=OnePlus V Pro 261203 · 前台快刷与黑名单场景恢复
 banner=Kin.png
 updateJson=https://ktwo.top:8443/update.json
