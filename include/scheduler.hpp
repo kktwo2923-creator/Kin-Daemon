@@ -1531,20 +1531,19 @@ public:
         function.FeasFunc(true);
     }
 
-    // [真黑名单·方案A] 彻底松手:全核在线 + 解锁频率(0~INT_MAX→硬件上下限) + 还原默认调速器/EAS,
-    // 不施加任何档位,把 CPU/GPU 交还系统接管。用于黑名单 App 前台时。
-    void releaseControl() {
+    // 黑名单只取消应用专属画像，不取消全局情景档。
+    // powersave 的 CoreOnline/Core6/Core7、频率、governor、GPU 仍由当前基础档决定。
+    void applyBlacklistGlobalMode() {
         std::lock_guard<std::recursive_mutex> lk(applyMtx);
-        char path[256];
-        for (int i = 0; i < kCoreCount; i++) {
-            FastSnprintf(path, sizeof(path), onlinePath, i);
-            utils.WriteInt(path, 1);
+        // 先放弃上一应用画像的 governor 参数，再完整重下发当前全局档。
+        // 这样 powersave 的 CoreOnline/Core6/Core7、频率、GPU 和调速器参数都能生效。
+        restoreSchedParams();
+        Config::AppProfile::currentMatch.store(-1);
+        for (int i = 0; i < kCoreCount; ++i) {
+            if (Performances::Online[i] != -1) lastAutoOnline_[i] = 1;
         }
-        for (int i = 0; i < kClusterCount; i++)
-            if (Config::Policy::CpuPolicy[i] != -1) waitClusterReady(Config::Policy::CpuPolicy[i]);
-        restoreSchedParams();   // 先恢复旧 governor 的参数，再切回默认 governor。
-        Reset();          // 解锁频率 + 默认调速器(walt/sugov_ext) + FeasFunc
-        applyBaseGpu();   // GPU 回到基础值，不继承上一画像的限制。
+        invalidateFreqCache();
+        applyBaseMode();
     }
 
     void invalidateFreqCache() {
@@ -2781,15 +2780,10 @@ public:
 
     void applyAllConfig(bool reloadFunctions = false) {
         std::lock_guard<std::recursive_mutex> lk(applyMtx);
-        // 配置重载/开机补应用不能把基础档写回仍被释放的前台。
-        if (blacklistReleased) {
-            if ((conf.mode == "auto" && Config::AutoMode::enable) || !Config::AppProfile::enable)
-                blacklistReleased = false;
-            else {
-                evalForegroundOnce(true);
-                if (blacklistReleased) return;
-            }
-        }
+        // 配置重载时仍保持黑名单语义：不套应用画像，但必须重新应用最新全局档。
+        // 后面的 applyCurrentMode()/applyWithProfile() 会重写 powersave 的 CoreOnline/Core6/Core7。
+        if ((conf.mode == "auto" && Config::AutoMode::enable) || !Config::AppProfile::enable)
+            blacklistReleased = false;
         if (reloadFunctions) function.ReloadFunC();
         // 配置变更(改频率/换模式/恢复默认)必清去重缓存: 否则若 sysfs 已被外部(如提频)抬高、
         // 而缓存仍是旧低值, 恢复同值会被判"未变"跳过 → 高频留住降不回 ("恢复配置也不生效")。
@@ -3278,8 +3272,8 @@ public:
             Config::AppProfile::currentMatch.store(-1);
             if (!blacklistReleased) {
                 blacklistReleased = true;
-                applyGamingGov(false, "黑名单前台/释放接管");
-                releaseControl();
+                applyGamingGov(false, "黑名单前台/跟随全局");
+                applyBlacklistGlobalMode();
             }
             return;
         }

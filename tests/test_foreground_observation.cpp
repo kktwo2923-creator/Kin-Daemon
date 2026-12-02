@@ -62,6 +62,8 @@ int main() {
     CHECK(corePlan(category(kernel), false) == fullCores);
     CHECK(corePlan(category(unknown), false) == fullCores);
     CHECK(corePlan(category(pushed), true) == videoCores);
+    // 黑名单只切回全局，不把全核上线语义带进 powersave；核心计划以当前全局类别策略为准。
+    CHECK(corePlan(category(pushed), false) == fullCores);
     app_policy_core_enable = false;
     CHECK(corePlan(category(video), false) == fullCores);
     CHECK(corePlan(category(pushed), true) == videoCores);

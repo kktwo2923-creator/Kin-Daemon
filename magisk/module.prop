@@ -1,8 +1,8 @@
 id=Kin
 name=OnePlus V Pro
-versionCode=261203
-version=261203
+versionCode=261204
+version=261203fix
 author=Ktwo
-description=OnePlus V Pro 261203 · 前台快刷与黑名单场景恢复
+description=OnePlus V Pro 261203fix · 黑名单跟随全局省电档
 banner=Kin.png
 updateJson=https://ktwo.top:8443/update.json
