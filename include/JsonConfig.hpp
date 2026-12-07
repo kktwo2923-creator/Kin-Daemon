@@ -3,6 +3,7 @@
 #include "Json/json.h"
 #include "Config.hpp"
 #include "ConfigValidation.hpp"
+#include "GameThreadAffinity.hpp"
 #include "Logger.hpp"
 #include <stdexcept>
 #include <cstring>
@@ -26,6 +27,29 @@ private:
     char buff[256];
 
 public:
+    kin::GameAffinityConfig gameAffinity;
+
+    // This opt-in is accepted only from the App settings overlay. Old factory
+    // ThreadAlloc flags and permissive string booleans do not grant it.
+    static kin::GameAffinityConfig parseGameAffinity(const json_view_t& doc) {
+        kin::GameAffinityConfig result;
+        try {
+            const auto& node = doc["Function"]["ThreadAlloc"];
+            result.enabled = node["game_enable"].get<bool>();
+            try {
+                const auto csv = node["game_pkgs"].get<string_t>();
+                result.games = kin::GameAffinityConfig::packages({csv.data(), csv.size()});
+            } catch (...) {}
+            const auto& blocked = node["blacklist_pkgs"];
+            if (!blocked.empty()) {
+                const auto csv = blocked.get<string_t>();
+                if (csv.size() > 64 * 1024) return {};
+                result.blacklist = kin::GameAffinityConfig::packages({csv.data(), csv.size()});
+            }
+        } catch (...) { return {}; }
+        return result;
+    }
+
     SchedParam  schedParam[kClusterCount];
     std::string mode;
     int         baseModelIdx = -1;
@@ -463,6 +487,7 @@ public:
         // ---- settings.json 覆盖层(App 开关) ----
         // 同结构 Function 子集, 用同一套 readXxx 解析: 键存在即覆盖出厂值, 缺键保持 config/默认。
         // 文件不存在/为空/解析失败 → 忽略覆盖层(仅 config 生效), 不影响守护启动。
+        gameAffinity = {};
         {
             const char* settingsPaths[] = {
                 settingsPath,
@@ -479,8 +504,10 @@ public:
                                std::istreambuf_iterator<char>());
                 if (!st.empty()) {
                     int rc2 = json::parse(&settingsJson, st.data(), st.data() + st.size());
-                    if (rc2 == 0) parseFunctionSection(settingsJson);
-                    else logger.Warn("settings.json 解析失败 错误码: %d, 已忽略覆盖层", rc2);
+                    if (rc2 == 0) {
+                        gameAffinity = parseGameAffinity(settingsJson);
+                        parseFunctionSection(settingsJson);
+                    } else logger.Warn("settings.json 解析失败 错误码: %d, 已忽略覆盖层", rc2);
                 }
             }
         }

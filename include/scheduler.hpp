@@ -83,6 +83,8 @@ private:
     Logger logger;
     Utils utils;
 
+    bool appProfileWorker_ = false;  // Written before starting either foreground worker; immutable afterwards.
+
     // 自动模式(mode=auto): autoActive_ 为应用当前模式时发布的门闸, autoModeTask 据此接管/休眠。
     // autoMode_ 须在 logger 之后声明(成员初始化序), 它持 logger 引用。
     std::atomic<bool> autoActive_{false};
@@ -117,6 +119,27 @@ private:
     static constexpr const char* storageTopAppPath = "/storage/emulated/0/Android/Kin/topapp.txt";
     std::mutex fgNoticeMtx_;                        // 同一命中不因轮询、心跳或两个模式切换而刷日志
     kin::BlacklistNotice blacklistNotice_;
+    // applyMtx serializes affinity writes, foreground observations and the settings overlay.
+    kin::GameThreadAffinity gameAffinity_;
+    kin::LinuxGameAffinity gameAffinityIo_;
+    std::atomic<bool> gameAffinityActive_{false};   // opt-in, or a deferred rollback still needs this cadence
+
+    void publishGameAffinityActive() {
+        gameAffinityActive_.store(gameAffinity_.pendingRestore() ||
+            (conf.gameAffinity.enabled && !conf.gameAffinity.games.empty()));
+    }
+
+    void configureGameAffinity() {
+        gameAffinity_.configure(gameAffinityIo_, conf.gameAffinity);
+        publishGameAffinityActive();
+    }
+
+    void stopGameAffinity() {
+        if (!gameAffinityActive_.load()) return;
+        std::lock_guard<std::recursive_mutex> lk(applyMtx);
+        gameAffinity_.stop(gameAffinityIo_);
+        publishGameAffinityActive();
+    }
 
     // ── App 类别缓存(ApplicationInfo.category): 每包名仅 dumpsys 一次, 之后命中缓存 ──
     // 取值: UNDEFINED=-1 GAME=0 AUDIO=1 VIDEO=2 IMAGE=3 SOCIAL=4 NEWS=5 MAPS=6 PRODUCTIVITY=7。
@@ -257,7 +280,8 @@ public:
         // 单 inotify 线程监控三个配置文件，替代原 config/json/perapp 三线程
         threads.emplace_back(thread(&Schedule::fileWatchTask, this));
 
-        if (Config::AppProfile::enable) {
+        appProfileWorker_ = Config::AppProfile::enable;
+        if (appProfileWorker_) {
             threads.emplace_back(thread(&Schedule::appProfileTask, this));
         }
         // 开机后多次重应用, 覆盖 ROM 晚启动的开机提频(否则要手动切模式才正常)
@@ -297,6 +321,7 @@ public:
                 logger.Info("屏幕状态: %s", cur ? "亮" : "灭");
                 wakeFsm();
             }
+            if (cur != 1) stopGameAffinity();
             if (waitStop(10000)) break;
         }
     }
@@ -388,6 +413,9 @@ public:
         for (auto& t : threads) {
             if (t.joinable()) t.join();
         }
+        stopGameAffinity();
+        if (gameAffinity_.pendingRestore()) stopGameAffinity();
+        if (gameAffinity_.pendingRestore()) logger.Warn("游戏线程亲和: 退出时仍有掩码无法确认/还原");
         sysTweaks_.restoreAll();
         { std::lock_guard<std::recursive_mutex> lk(applyMtx); restoreSchedParams(); }  // 线程已 join, 仅串行化状态
         dnd_.release();   // 守护退出/重载: 把免打扰还回用户原值, 别把用户留在静音状态
@@ -440,7 +468,7 @@ public:
             nextPoll = now + Ms(kin::kForegroundPollMs);
             nextEvent = now + Ms(kin::kForegroundEventMinMs);
             lk.unlock();   // sampleForeground 可能取 applyMtx；配置线程持该锁时也会通知 FSM。
-            const bool changed = lit ? sampleForeground() != *current : autoMode_.screenState() != 0;
+            const bool changed = lit ? sampleForegroundForAuto() != *current : autoMode_.screenState() != 0;
             lk.lock();
             if (changed) {
                 fsmWake_.store(false);  // 本拍已因前台变化返回，合并同时到达的完整唤醒。
@@ -1598,6 +1626,9 @@ public:
         // 的 hotplug 往返(每簇 waitClusterReady 最多 200ms)。
         const bool wasAuto = autoActive_.exchange(false);
         if (wasAuto) {
+            // The existing manual worker may still be in its 60s automatic-mode gate.
+            // Release now rather than holding a mask across that cadence handoff.
+            stopGameAffinity();
             autoMode_.takeoverExit(false);
             onlineAll();
             autoMode_.takeoverSettled();
@@ -1731,6 +1762,18 @@ public:
                 // 退 auto 后的冷却只是防抖, 旧实现等满 3s: 用户"切走又切回"时 autoActive_ 已经是 true,
                 // 这里却还要睡完 3s 才回到循环 —— 期间 FSM 一个上限都没写(游戏里就是卡一下)。
                 // 改成 300ms 短等: waitFsmTick 会被切档的 wakeFsm 立刻打断。
+                if (!appProfileWorker_ && gameAffinityActive_.load()) {
+                    std::lock_guard<std::recursive_mutex> lk(applyMtx);
+                    if (!autoActive_.load()) {
+                        const int screen = autoMode_.screenState();
+                        if (screen != 1) stopGameAffinity();
+                        else {
+                            long long ageMs = -1;
+                            const auto fg = sampleForeground(&ageMs);
+                            watchGameAffinity(screen, false, fg, ageMs);
+                        }
+                    }
+                }
                 if (waitFsmTick(300)) break;
                 continue;
             }
@@ -1768,8 +1811,9 @@ public:
                 tickCfg.gameUclampMin = Config::AutoMode::game_uclamp_min;
             }
 
-            const auto foreground = mx.screenOn != 0 ? sampleForeground()
+            const auto foreground = mx.screenOn != 0 ? sampleForegroundForAuto()
                 : kin::ForegroundObservation{{}, {}, kin::ForegroundOrigin::ScreenOff};
+            if (mx.screenOn == 0) watchGameAffinity(0, true, foreground, -1);
             reportBlacklistHit(foreground, true);
             if (foreground.blacklisted()) lastLoggedFgPkg_.clear();
             const char* foregroundSource = foreground.source();
@@ -2903,7 +2947,9 @@ public:
         // readConfig 改写 Performances/AppProfile 等全局 string，必须与画像应用互斥
         std::lock_guard<std::recursive_mutex> lk(applyMtx);
         modeMtimeChkMs_ = 0;   // mode.txt 刚变, 裁决缓存作废
+        const auto oldAffinity = conf.gameAffinity;
         if (conf.readConfig()) {
+            if (oldAffinity != conf.gameAffinity) configureGameAffinity();
             applyAllConfig();
             Config::GameList::loadUserList();   // 用户可能刚改了 gamelist.txt
             configGeneration_.fetch_add(1, std::memory_order_release);
@@ -2930,12 +2976,17 @@ public:
         }
         std::lock_guard<std::recursive_mutex> lk(applyMtx);
         if (conf.readConfig()) {
+            configureGameAffinity();
             applyAllConfig(true);
             configGeneration_.fetch_add(1, std::memory_order_release);
             autoMode_.noteConfigApplied();      // 配置指纹换代(仅标记+落盘, 不改 alpha)
             wakeFsm();
             lastHash = h;
         } else {
+            // Preserve the existing scheduling configuration on parse failure, but keep this
+            // optional writer off until a successful reload confirms opt-in again.
+            conf.gameAffinity = {};
+            configureGameAffinity();
             logger.Warn("JSON 配置重载失败，跳过应用");
         }
     }
@@ -2953,9 +3004,9 @@ public:
                 if (waitStop(5000)) break;
                 continue;
             }
-            int wd = inotify_add_watch(fd, watchDir, IN_CLOSE_WRITE | IN_MOVED_TO);
+            int wd = inotify_add_watch(fd, watchDir, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM);
             const int wdStorage = inotify_add_watch(fd, "/storage/emulated/0/Android/Kin",
-                                                     IN_CLOSE_WRITE | IN_MOVED_TO);
+                                                     IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM);
             if (wd < 0 && wdStorage < 0) {
                 logger.Error("inotify_add_watch 失败 %s 和 /storage/emulated/0/Android/Kin: %s",
                              watchDir, strerror(errno));
@@ -3009,6 +3060,16 @@ public:
                     ptr += sizeof(struct inotify_event) + ev->len;
                     if (ev->mask & (IN_IGNORED | IN_UNMOUNT)) { alive = false; continue; } // watch 失效，重建
                     if (ev->len == 0) continue;
+                    if (ev->mask & (IN_DELETE | IN_MOVED_FROM)) {
+                        if (strcmp(ev->name, "settings.json") == 0 && gameAffinityActive_.load()) {
+                            std::lock_guard<std::recursive_mutex> lk(applyMtx);
+                            conf.gameAffinity = {};
+                            configureGameAffinity();
+                            // The next regular file/hashing event still applies legacy settings.
+                            lastJsonHash = 0;
+                        }
+                        continue;
+                    }
                     if      (strcmp(ev->name, "mode.txt") == 0)             onModeChanged(lastModeHash);
                     else if (strcmp(ev->name, "config.json") == 0)          onJsonChanged(lastJsonHash);
                     else if (strcmp(ev->name, "settings.json") == 0)        onJsonChanged(lastJsonHash);
@@ -3221,10 +3282,10 @@ public:
         return true;
     }
 
-    kin::ForegroundObservation sampleForeground() {
+    kin::ForegroundObservation sampleForeground(long long* pushAgeMs = nullptr) {
         const auto now = wallNowMs();
-        std::string pushed = kin::readFreshForegroundPush(topAppPath, now);
-        if (pushed.empty()) pushed = kin::readFreshForegroundPush(storageTopAppPath, now);
+        std::string pushed = kin::readFreshForegroundPush(topAppPath, now, pushAgeMs);
+        if (pushed.empty()) pushed = kin::readFreshForegroundPush(storageTopAppPath, now, pushAgeMs);
         return kin::observeForeground(std::move(pushed), [this] { return utils.getTopAppFast(); },
             [this](const std::string& pkg) {
                 std::lock_guard<std::recursive_mutex> lk(applyMtx);
@@ -3232,6 +3293,30 @@ public:
                 Config::AppProfile::isBlacklisted(pkg.c_str(), &rule);
                 return rule;
             });
+    }
+
+    void watchGameAffinity(int screen, bool automatic, const kin::ForegroundObservation& fg, long long ageMs) {
+        if (!gameAffinityActive_.load()) return;
+        std::lock_guard<std::recursive_mutex> lk(applyMtx);
+        if (shouldExit_.load() || autoActive_.load() != automatic) return;
+        // Existing FSM accepts up to 15s/legacy heartbeats. Affinity needs a contemporary
+        // window observation and a matching live top-app process, not cpuset alone.
+        const bool current = ageMs >= 0 && ageMs < 4500;
+        if (!fg.package.empty() && Config::AppProfile::isBlacklisted(fg.package.c_str())) {
+            gameAffinity_.stop(gameAffinityIo_);
+        } else {
+            gameAffinity_.update(gameAffinityIo_, screen, fg, current, nowMs());
+        }
+        publishGameAffinityActive();
+    }
+
+    kin::ForegroundObservation sampleForegroundForAuto() {
+        if (!gameAffinityActive_.load()) return sampleForeground();
+        std::lock_guard<std::recursive_mutex> lk(applyMtx);
+        long long ageMs = -1;
+        const auto fg = sampleForeground(&ageMs);
+        watchGameAffinity(autoMode_.screenState(), true, fg, ageMs);
+        return fg;
     }
 
     void reportBlacklistHit(const kin::ForegroundObservation& fg, bool automatic) {
@@ -3242,7 +3327,7 @@ public:
     }
 
     void onTopAppChanged() {
-        if (autoMode_.screenState() == 0) return;
+        if (autoMode_.screenState() == 0) { stopGameAffinity(); return; }
         if (autoActive_.load()) requestForegroundProbe();
         else evalForegroundOnce(true);
     }
@@ -3262,8 +3347,12 @@ public:
             blacklistReleased = false;   // 否则退 auto 后黑名单前台不再触发"释放接管"
             return;
         }
+        const bool affinity = gameAffinityActive_.load();
+        if (!Config::AppProfile::enable && !affinity) return;
+        long long ageMs = -1;
+        const auto foreground = sampleForeground(affinity ? &ageMs : nullptr);
+        if (affinity) watchGameAffinity(autoMode_.screenState(), false, foreground, ageMs);
         if (!Config::AppProfile::enable) return;
-        const auto foreground = sampleForeground();
         reportBlacklistHit(foreground, false);
         if (foreground.blacklisted()) {
             heldPkg.clear();
@@ -3393,7 +3482,9 @@ public:
                 if (event != 0) requestForegroundProbe();
                 continue;
             }
-            if (autoMode_.screenState() == 0) continue;
+            const int screen = autoMode_.screenState();
+            if (screen != 1) stopGameAffinity();
+            if (screen == 0) continue;
             const auto now = nowMs();
             if (now - lastManualProbe < 150) continue;
             lastManualProbe = now;
@@ -3473,6 +3564,7 @@ public:
                     Meta::name.c_str(), Meta::version, Meta::author.c_str(),
                     Meta::loglevel.c_str(), __DATE__, __TIME__);
         bool configOk = conf.readConfig();
+        if (configOk) configureGameAffinity();
         function.AllFunC();
         if (configOk) {
             applyCurrentMode();

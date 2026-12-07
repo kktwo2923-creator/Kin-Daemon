@@ -105,7 +105,7 @@ inline constexpr long long kForegroundPushTtlMs = 15'000;  // 兼容旧版 10s�
 
 // 推送使用 tmp + rename。时间戳和内容必须来自同一个 fd；读旧文件不应给它续期。
 #if defined(__linux__)
-inline std::string readFreshForegroundPush(const char* path, long long wallMs) {
+inline std::string readFreshForegroundPush(const char* path, long long wallMs, long long* ageMs = nullptr) {
     const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return {};
     struct stat st{};
@@ -129,7 +129,9 @@ inline std::string readFreshForegroundPush(const char* path, long long wallMs) {
     const auto end = pkg.find_last_not_of("\r\n \t");
     if (end == pkg.npos) return {};
     pkg = pkg.substr(0, end + 1);
-    return hasForegroundPackage(pkg) ? std::string(pkg) : std::string();
+    if (!hasForegroundPackage(pkg)) return {};
+    if (ageMs) *ageMs = age;
+    return std::string(pkg);
 }
 #endif
 

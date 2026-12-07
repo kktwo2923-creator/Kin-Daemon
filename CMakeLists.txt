@@ -265,6 +265,9 @@ if(BUILD_TESTING AND NOT ANDROID)
         add_test(NAME kin_syswrite_existing COMMAND kin_test_syswrite_existing)
 
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_executable(kin_test_game_thread_affinity tests/test_game_thread_affinity.cpp)
+            add_test(NAME kin_game_thread_affinity COMMAND kin_test_game_thread_affinity)
+
             add_executable(kin_test_screen_discovery tests/test_screen_discovery.cpp)
             target_link_libraries(kin_test_screen_discovery PRIVATE Threads::Threads)
             target_link_options(kin_test_screen_discovery PRIVATE
