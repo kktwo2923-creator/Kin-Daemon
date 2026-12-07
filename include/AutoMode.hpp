@@ -677,7 +677,7 @@ public:
 
     // 屏幕亮/灭状态(复用 slot 15 的缓存 fd 读背光节点): 1=亮 0=灭 -1=未知。
     // 供 Schedule 的 cpuEnforceTask/bgTrimTask 复用, 取代各自的 dumpsys popen(省派生进程与唤醒)。
-    // 加锁串行化首次 screenPath_ 探测与 preadFd, 跨线程(autoModeTask/cpuEnforce/bgTrim)安全。
+    // 加锁串行化面板探测与 preadFd, 跨线程(autoModeTask/cpuEnforce/bgTrim)安全。
     int screenState() {
         std::lock_guard<std::recursive_mutex> lk(mtx_);
         return readScreenOn();
@@ -1643,14 +1643,16 @@ private:
     const char* curPath_ = nullptr;
     // 折叠屏多面板: 内外屏各一个 backlight 设备, 必须分别读再汇总(见 ScreenState.hpp)。
     static constexpr int kMaxScreenPanels = 4;
+    static constexpr int kScreenFdSlot = 15;
+    static constexpr long long kScreenPanelRetryMs = 2000;
     struct ScreenPanel {
         char brightness[128] = {0};
         char blPower[128] = {0};
         bool hasBlPower = false;
     };
     ScreenPanel screenPanels_[kMaxScreenPanels];
-    int screenPanelCount_ = -1;   // -1=未探测; 0=无可用面板
-    const char* screenPath_ = nullptr;   // 兼容旧引用(不再用于判定)
+    int screenPanelCount_ = 0;
+    long long nextScreenPanelProbeMs_ = 0;  // 仅缓存空拓扑的重试时间，不缓存亮灭读数。
 
     // ── 厂商压频 / headroom(移植 ASB metrics_read_thermal 的 msm_performance 读取 + 死信号检测) ──
     // headroom% = 厂商内核强制的 CPU 最大频(policy0) / 本机硬件最大频。<100 即厂商在压频。
@@ -2475,36 +2477,47 @@ private:
     // 缓存到内屏时, 折起来用外屏会被误判成"息屏"(进而压频), 即"折叠屏亮灭识别失败"。
     // 现在: 每次同时读所有可用面板 + bl_power, 任一屏亮即判亮屏; 全部读失败则重新探测。
     int readScreenOn() {
-        if (screenPanelCount_ <= 0) probeScreenPanels();
-        if (screenPanelCount_ <= 0) return readScreenOnDpms();   // 无 backlight 设备 → DRM dpms 兜底
+        if (screenPanelCount_ == 0) {
+            timespec ts{};
+            const bool clockOk = clock_gettime(CLOCK_MONOTONIC, &ts) == 0;
+            const auto nowMs = static_cast<long long>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+            if (!clockOk || nowMs >= nextScreenPanelProbeMs_) {
+                probeScreenPanels();
+                // 只对空探测退避：DPMS 机型无需在每个调用点扫描背光目录。
+                nextScreenPanelProbeMs_ = screenPanelCount_ == 0 ? nowMs + kScreenPanelRetryMs : 0;
+            }
+            if (screenPanelCount_ == 0) return readScreenOnDpms();
+        }
 
-        kin::PanelReading rd[8];
-        int n = 0;
-        bool anyOk = false;
-        for (int i = 0; i < screenPanelCount_ && n < 8; ++i) {
+        kin::PanelReading rd[kMaxScreenPanels];
+        for (int i = 0; i < screenPanelCount_; ++i) {
             const ScreenPanel& sp = screenPanels_[i];
-            // slot 15 复用: 每轮只缓存第一个面板的 fd, 其余用一次性读(面板数通常 1~2, 开销可忽略)
+            // 只缓存首个面板的 fd，其余面板直接读。
             bool ok = false;
-            long br;
-            if (i == 0) br = readFdLong(15, sp.brightness, ok);
-            else        br = readRawLong(sp.brightness, ok);
-            rd[n].brightness = ok ? br : -1;
-            if (ok) anyOk = true;
+            const long br = i == 0 ? readFdLong(kScreenFdSlot, sp.brightness, ok)
+                                   : readRawLong(sp.brightness, ok);
+            rd[i].brightness = ok ? br : -1;
+            if (rd[i].brightness < 0) {
+                // pread 可能成功却返回无效亮度；别把这个 fd 留给下一次发现的面板。
+                if (i == 0 && cachedFd_[kScreenFdSlot] >= 0) {
+                    close(cachedFd_[kScreenFdSlot]);
+                    cachedFd_[kScreenFdSlot] = -1;
+                }
+                continue;
+            }
             if (sp.hasBlPower) {
                 bool ok2 = false;
                 long bp = readRawLong(sp.blPower, ok2);
-                rd[n].hasBlPower = ok2;
-                rd[n].blPower = ok2 ? bp : -1;
+                rd[i].hasBlPower = ok2;
+                rd[i].blPower = ok2 ? bp : -1;
             }
-            ++n;
         }
-        const int st = kin::screenOnFromPanels(rd, n);
-        if (st < 0 && !anyOk) {
-            // 所有面板节点都读失败: 可能合盖后换了面板或节点被摘除 → 下次重新探测
-            screenPanelCount_ = -1;
-            return readScreenOnDpms();
-        }
-        return st;
+        const int st = kin::screenOnFromPanels(rd, screenPanelCount_);
+        if (st >= 0) return st;
+        // 全部背光读数无效：本次走 DPMS，下次立即重探；探测为空才退避。
+        screenPanelCount_ = 0;
+        nextScreenPanelProbeMs_ = 0;
+        return readScreenOnDpms();
     }
 
     // 探测所有可用的面板背光设备(含 bl_power 探测)。结果缓存, 读全失败时清空重探。

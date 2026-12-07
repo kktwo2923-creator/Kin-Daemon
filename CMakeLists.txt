@@ -263,6 +263,14 @@ if(BUILD_TESTING AND NOT ANDROID)
         add_executable(kin_test_syswrite_existing tests/test_syswrite_existing.cpp)
         target_include_directories(kin_test_syswrite_existing PRIVATE ${CMAKE_SOURCE_DIR}/include)
         add_test(NAME kin_syswrite_existing COMMAND kin_test_syswrite_existing)
+
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_executable(kin_test_screen_discovery tests/test_screen_discovery.cpp)
+            target_link_libraries(kin_test_screen_discovery PRIVATE Threads::Threads)
+            target_link_options(kin_test_screen_discovery PRIVATE
+                "LINKER:--wrap=open" "LINKER:--wrap=opendir" "LINKER:--wrap=clock_gettime")
+            add_test(NAME kin_screen_discovery COMMAND kin_test_screen_discovery)
+        endif()
     endif()
 endif()
 
