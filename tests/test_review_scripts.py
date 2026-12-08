@@ -239,7 +239,9 @@ fixture="$proc"
 mode="$3"
 sleeps=0
 ''' + 'kinetic_start_time() {' + funcs + stop.replace('/proc/', '"$fixture"/'), encoding="utf-8")
-        run = subprocess.run(["sh", str(script), str(mod), str(proc), mode],
+        # Android mksh / BusyBox ash support read -d for NUL-separated argv.
+        # Ubuntu /bin/sh is dash, which does not; use bash for this host-only fixture.
+        run = subprocess.run(["bash", str(script), str(mod), str(proc), mode],
                              check=True, timeout=5, capture_output=True, text=True)
         daemon = ['-TERM 201', '-TERM 203', '-KILL 201'] if mode == 'normal' else [
             '未确认监督器退出，跳过守护终止以避免重启竞争']

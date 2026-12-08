@@ -69,6 +69,8 @@ if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Android-specific link libraries
     if(ANDROID)
         target_link_libraries(Kin PRIVATE log)
+        # Match shipped native builds on Android devices using 16 KiB pages.
+        target_link_options(Kin PRIVATE "LINKER:-z,max-page-size=16384")
     endif()
 
     # Post-build: strip binary for Android Release builds (learned from CoreTaskOptimizer)
