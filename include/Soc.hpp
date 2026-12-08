@@ -9,6 +9,7 @@
 //   - 默认值面向高通骁龙(8 Elite Gen5 / SM8650 系)。
 //   - 遍历惯例: for (const char* const* pp = Soc::kXxx; *pp; ++pp) { const char* p = *pp; ... }
 #pragma once
+#include <cstring>
 
 namespace Soc {
 
@@ -77,9 +78,23 @@ namespace Soc {
         "/sys/kernel/msm_performance/parameters/cpu_max_freq";
 
     // ── CPU 温度传感器类型关键字(匹配 /sys/class/thermal/*/type, 小写) ──
+    inline constexpr int kCpuThermalZoneLimit = 128;  // thermal_zone0..127（编号可稀疏）
+    inline constexpr int kCpuThermalCapacity = 24;
     inline constexpr const char* const kThermalKeywords[] = {
         "cpu", "apc", "silver", "gold", "prime", "cpuss", nullptr,
     };
+
+    // 只有候选数量超过容量时才影响取舍；采样仍以实际读数为准，不作机型推断。
+    // 优先保留天玑 cpu-big-* 和常见骁龙 prime/gold 温区；APC/CPUSS 等仍是有效后备。
+    inline int cpuThermalPriority(const char* typeLc) {
+        if (std::strstr(typeLc, "prime") || std::strstr(typeLc, "cpu-big")) return 2;
+        if (std::strstr(typeLc, "gold")) return 1;
+        for (const char* keyword : kThermalKeywords) {
+            if (!keyword) break;
+            if (std::strstr(typeLc, keyword)) return 0;
+        }
+        return -1;
+    }
 
     // ── 皮肤/外壳温度传感器优先级(忠实 ASB v59 asb_metrics.h 的五级梯) ──
     // 返回 >0 表示是皮肤类传感器, 数值越小越优先(择一最佳物理外壳 zone); 0=非皮肤。

@@ -143,6 +143,7 @@ if(BUILD_TESTING AND NOT ANDROID)
     add_executable(kin_test_oiface_restore tests/test_oiface_restore.cpp)
     target_include_directories(kin_test_oiface_restore PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME kin_test_oiface_restore COMMAND kin_test_oiface_restore)
+    set_tests_properties(kin_test_oiface_restore PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(kin_test_presence_cache tests/test_presence_cache.cpp)
     target_include_directories(kin_test_presence_cache PRIVATE ${CMAKE_SOURCE_DIR}/include)
@@ -239,6 +240,18 @@ if(BUILD_TESTING AND NOT ANDROID)
     target_include_directories(kin_test_freq_write_order PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME kin_freq_write_order COMMAND kin_test_freq_write_order)
 
+    add_executable(kin_test_cpu_frequency_policy tests/test_cpu_frequency_policy.cpp)
+    target_include_directories(kin_test_cpu_frequency_policy PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME kin_cpu_frequency_policy COMMAND kin_test_cpu_frequency_policy)
+
+    add_executable(kin_test_fpsgo_ownership tests/test_fpsgo_ownership.cpp)
+    target_include_directories(kin_test_fpsgo_ownership PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME kin_fpsgo_ownership COMMAND kin_test_fpsgo_ownership)
+
+    add_executable(kin_test_gpu_limit_guard tests/test_gpu_limit_guard.cpp)
+    target_include_directories(kin_test_gpu_limit_guard PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME kin_gpu_limit_guard COMMAND kin_test_gpu_limit_guard)
+
     # 模型元数据(来源/代际/配置指纹/持久化)与启动习惯学习: 纯头文件, 无 Android 依赖。
     add_executable(kin_test_model_meta tests/test_model_meta.cpp)
     target_include_directories(kin_test_model_meta PRIVATE ${CMAKE_SOURCE_DIR}/include)
@@ -273,6 +286,26 @@ if(BUILD_TESTING AND NOT ANDROID)
             target_link_options(kin_test_screen_discovery PRIVATE
                 "LINKER:--wrap=open" "LINKER:--wrap=opendir" "LINKER:--wrap=clock_gettime")
             add_test(NAME kin_screen_discovery COMMAND kin_test_screen_discovery)
+
+            add_executable(kin_test_cpu_thermal_discovery tests/test_cpu_thermal_discovery.cpp)
+            target_link_libraries(kin_test_cpu_thermal_discovery PRIVATE Threads::Threads)
+            target_link_options(kin_test_cpu_thermal_discovery PRIVATE
+                "LINKER:--wrap=open" "LINKER:--wrap=opendir" "LINKER:--wrap=stat")
+            add_test(NAME kin_cpu_thermal_discovery COMMAND kin_test_cpu_thermal_discovery)
+
+            add_executable(kin_test_manual_blacklist_cap tests/test_manual_blacklist_cap.cpp)
+            target_compile_definitions(kin_test_manual_blacklist_cap PRIVATE KIN_FREQUENCY_FIXTURE)
+            target_link_libraries(kin_test_manual_blacklist_cap PRIVATE Threads::Threads)
+            target_link_options(kin_test_manual_blacklist_cap PRIVATE "LINKER:--wrap=open")
+            add_test(NAME kin_manual_blacklist_cap COMMAND kin_test_manual_blacklist_cap)
+
+            add_executable(kin_test_gpu_path_recovery tests/test_gpu_path_recovery.cpp)
+            target_link_libraries(kin_test_gpu_path_recovery PRIVATE Threads::Threads)
+            target_link_options(kin_test_gpu_path_recovery PRIVATE -static-libstdc++ -static-libgcc
+                "LINKER:--wrap=open"
+                "LINKER:--wrap=access" "LINKER:--wrap=chmod" "LINKER:--wrap=opendir"
+                "LINKER:--wrap=clock_gettime")
+            add_test(NAME kin_gpu_path_recovery COMMAND kin_test_gpu_path_recovery)
         endif()
     endif()
 endif()

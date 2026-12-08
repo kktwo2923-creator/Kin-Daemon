@@ -22,6 +22,8 @@
 #include "IdleUclamp.hpp"
 #include "PowerBoostNode.hpp"
 #include "FreqWriteOrder.hpp"
+#include "CpuFrequencyPolicy.hpp"
+#include "FpsgoOwnership.hpp"
 #include "PackageName.hpp"
 #include "DeviceValidation.hpp"
 #include "GameList.hpp"
@@ -251,11 +253,13 @@ private:
     string_t lastGovernor[Config::kClusterCount];
     // 各簇 cpuinfo_max_freq(kHz) 缓存(硬件固定, 读一次): 供 FSM 给超大核簇按硬件等比缩放上限
     int      clusterHwMaxKHz_[Config::kClusterCount] = { 0, 0, 0, 0 };
-    // 各簇可用频点缓存(scaling_available_frequencies)。内核写入 scaling_max_freq 时会把
-    // 非 OPP 的请求向下对齐到最近可用频点，逐簇账本必须比较"请求对应的 OPP"而不是原始请求，
-    // 否则每次都会误报 pending。频点表在开机内不变，首次读取后缓存。
-    std::vector<int> clusterOpps_[Config::kClusterCount];
-    bool     clusterOppsLoaded_[Config::kClusterCount] = { false, false, false, false };
+    // 频点表和已验证的上限均绑定 policy 编号，由 applyMtx 下的调度路径串行访问。
+    struct CpuOppCache {
+        int policy = -1;
+        long long retryAtMs = 0;
+        std::vector<int> values;
+        kin::OwnedCpuCap dynamicCap;
+    } cpuOpp_[Config::kClusterCount];
     // 各簇 cpuinfo_min_freq(kHz) 缓存(硬件固定, 读一次): 供风驰游戏态写硬件地板极限
     int      clusterHwMinKHz_[Config::kClusterCount] = { 0, 0, 0, 0 };
     // ── 游戏态调速器切换(AutoMode.gaming_gov, 风驰内核 hm/scx 等): 进 GAMING 换、离开还原 ──
@@ -268,6 +272,12 @@ private:
     string_t cameraSavedTopAppCpus_;                       // 进入前 top-app cpuset 原值(空=没动)
     string_t cameraSavedFgCpus_;                           // 进入前 foreground cpuset 原值(空=没动)
     string_t cameraSavedUclampMaxFg_;                      // 进入前 foreground uclamp.max 原值(空=没动)
+#ifdef KIN_FREQUENCY_FIXTURE
+    friend struct ManualBlacklistCapTest;
+    struct FrequencyFixture {};
+    explicit Schedule(FrequencyFixture) : frequencyFixture_(true) {}
+    bool frequencyFixture_ = false;
+#endif
 public:
     Schedule& operator=(Schedule&&) = delete;
 
@@ -399,6 +409,9 @@ public:
 
     // 同 Function::stopGuards 风格：置位 → 唤醒(cv + eventfd) → join，成员销毁前线程已全部退出
     ~Schedule() {
+#ifdef KIN_FREQUENCY_FIXTURE
+        if (frequencyFixture_) return;
+#endif
         {
             std::lock_guard<std::mutex> lk(stopMtx_);
             shouldExit_.store(true);
@@ -557,16 +570,15 @@ public:
                 lastMinFreq[cluster].clear();
                 lastMaxFreq[cluster].clear();
                 lastGovernor[cluster].clear();
+                cpuOpp_[cluster].dynamicCap.reset();
             }
             return;
         }
 
-        // 不以 last* 内存缓存短路：ROM/其他模块可能在两拍之间改写节点，
-        // 必须每次通过统一的读后比较核对实际 sysfs 值。last* 仅记录最近一次成功值，
-        // 供外部切换/离线重上线时同步状态，不是节点所有权证明。
-
+        // last* 是手动巡检的目标，不是节点所有权证明；写前仍检查实时值。
         // 先写 governor 再写 min/max：切调速器时内核可能重置频率。
         bool govOk = true;
+        string_t actualGovernor = Governor;
         if (!Governor.empty()) {
             FastSnprintf(path, sizeof(path), GovernorPath, Policy);
             bool ok = utils.FileWriteIfChangedBlocking(path, Governor);
@@ -577,11 +589,12 @@ public:
                     if (utils.FileWriteIfChangedBlocking(path, fb)) {
                         logger.Warn("CPU簇: %d 调速器 %s 不可用, 已回退 %s",
                                     Policy, Governor.c_str(), fb.c_str());
+                        actualGovernor = fb;
                         ok = true;
                     }
                 }
             }
-            if (ok) logger.Debug("CPU簇: %d 调速器: %s", Policy, Governor.c_str());
+            if (ok) logger.Debug("CPU簇: %d 调速器: %s", Policy, actualGovernor.c_str());
             else {
                 // 限流：同簇 60s 内只报一条。写失败每拍都会重试，不限流时一次 EBUSY
                 // 就能把 512KB 的 log.txt 轮转窗口刷满，真正的历史被挤掉。
@@ -597,40 +610,42 @@ public:
             govOk = ok;
         }
 
-        // 写失败时不更新去重缓存，否则同值重试会被永久跳过。
-        // 新下限高于当前上限时先写上限, 否则这一拍的 min 会被内核拒绝并停在旧值。
-        bool freqOk = true;
-        const bool hasMin = !MinFreq.empty();
-        const bool hasMax = !MaxFreq.empty();
-        bool maxFirst = false;
-        if (hasMin && hasMax) {
-            char minNow[256], maxNow[256];
-            FastSnprintf(minNow, sizeof(minNow), MinFreqPath, Policy);
-            FastSnprintf(maxNow, sizeof(maxNow), MaxFreqPath, Policy);
-            maxFirst = kin::writeMaxBeforeMin(utils.readInt(minNow), utils.readInt(maxNow),
-                                              atoi(MinFreq.c_str()), atoi(MaxFreq.c_str()));
+        const int rawMin = MinFreq.empty() ? -1 : kin::cpuKHz({MinFreq.data(), MinFreq.size()});
+        const int rawMax = MaxFreq.empty() ? -1 : kin::cpuKHz({MaxFreq.data(), MaxFreq.size()});
+        const auto limits = cluster >= 0
+            ? kin::alignCpuLimits(cpuOppsFor(cluster, Policy), rawMin, rawMax)
+            : kin::CpuLimits{rawMin, rawMax};
+        char minPath[160], maxPath[160];
+        snprintf(minPath, sizeof(minPath), MinFreqPath, Policy);
+        snprintf(maxPath, sizeof(maxPath), MaxFreqPath, Policy);
+        const auto minText = limits.minKHz >= 0 ? std::to_string(limits.minKHz) : std::string();
+        const auto maxText = limits.maxKHz >= 0 ? std::to_string(limits.maxKHz) : std::string();
+        const bool paired = !minText.empty() && !maxText.empty();
+        const bool maxFirst = paired && kin::writeMaxBeforeMin(readCpuKHz(minPath), readCpuKHz(maxPath),
+                                                               limits.minKHz, limits.maxKHz);
+        // Cache the requested OPP even on a failed write so a manual cap is still
+        // checked on the next tick; do not reapply the entire profile just for this.
+        if (cluster >= 0) {
+            lastMinFreq[cluster] = string_t(minText.c_str());
+            lastMaxFreq[cluster] = string_t(maxText.c_str());
+            if (govOk) lastGovernor[cluster] = actualGovernor;
         }
-        if (maxFirst) {
-            FastSnprintf(path, sizeof(path), MaxFreqPath, Policy);
-            if (!utils.FileWriteIfChangedBlocking(path, MaxFreq)) freqOk = false;
-            logger.Debug("CPU簇: %d 最大频率: %s", Policy, MaxFreq.c_str());
-        }
-        if (hasMin) {
-            FastSnprintf(path, sizeof(path), MinFreqPath, Policy);
-            if (!utils.FileWriteIfChangedBlocking(path, MinFreq)) freqOk = false;
-            logger.Debug("CPU簇: %d 最小频率: %s", Policy, MinFreq.c_str());
-        }
-        if (hasMax && !maxFirst) {
-            FastSnprintf(path, sizeof(path), MaxFreqPath, Policy);
-            if (!utils.FileWriteIfChangedBlocking(path, MaxFreq)) freqOk = false;
-            logger.Debug("CPU簇: %d 最大频率: %s", Policy, MaxFreq.c_str());
-        }
-
-        if (cluster >= 0 && govOk && freqOk) {
-            lastMinFreq[cluster]  = MinFreq;
-            lastMaxFreq[cluster]  = MaxFreq;
-            lastGovernor[cluster] = Governor;
-        }
+        const auto writeMin = [&] {
+            if (minText.empty()) return;
+            utils.FileWriteIfChangedBlocking(minPath, minText.c_str());
+        };
+        const auto writeMax = [&] {
+            if (maxText.empty()) return;
+            const int live = readCpuKHz(maxPath);
+            if (cluster >= 0) cpuOpp_[cluster].dynamicCap.observed(live);
+            if (live == limits.maxKHz) return;
+            if (cluster >= 0) cpuOpp_[cluster].dynamicCap.reset();
+            if (utils.FileWriteObservedOnce(maxPath, maxText) && cluster >= 0)
+                cpuOpp_[cluster].dynamicCap.wroteAndReadBack(limits.maxKHz, readCpuKHz(maxPath));
+        };
+        if (maxFirst) writeMax();
+        writeMin();
+        if (!maxFirst) writeMax();
     }
 
     // 非游戏档 governor 兜底：画像留空 → 基础模式 → SoC 默认(高通 conservative / 其他 sugov_ext)。
@@ -1163,27 +1178,20 @@ public:
     int lastPwrW_ = -1;   // 上次功率 W(日志用)
     bool pwrParkBig_ = false;   // 临界功率(≥critical_w): 强制关大核(保命), reconcileAutoCores 读取
 
-    // ── P3-⑪ 天玑 FPSGO(联发科官方帧感知引擎) ──
-    // force_onoff: 0=跟随系统 1=强制开 2=强制关。game_heavy 游戏强开(1), 离开还原(0)。
-    // 节点仅 MTK 存在; 非 MTK 首探失败则永久禁用。边沿驱动。
-    int  fpsgoAvail_ = -1;                  // -1=未探测 0=不可用 1=可用
-    int  fpsgoState_ = -1;                  // 已写值(-1=未知)
-    const char* fpsgoNode_ = "/sys/kernel/fpsgo/common/force_onoff";
-    bool fpsgoUsable() {                     // 懒探测(只判节点存在, 不写); MTK 才有
-        if (fpsgoAvail_ < 0) {
-            struct stat st;
-            fpsgoAvail_ = (stat(fpsgoNode_, &st) == 0) ? 1 : 0;
-        }
-        return fpsgoAvail_ == 1;
+    // force_onoff: 0=跟随系统, 1=强制开, 2=强制关。保持用户 opt-in。
+    kin::FpsgoOwnership fpsgo_;
+    static constexpr const char* fpsgoNode_ = "/sys/kernel/fpsgo/common/force_onoff";
+    bool fpsgoUsable() {
+        struct stat st{};
+        return stat(fpsgoNode_, &st) == 0;
     }
     void applyFpsgo(bool on) {
-        if (!fpsgoUsable()) return;
-        int want = on ? 1 : 0;
-        if (want == fpsgoState_) return;    // 边沿
-        if (utils.FileWriteIfChangedBlocking(fpsgoNode_, string_t(want ? "1" : "0"))) {
-            fpsgoState_ = want;
-            logger.Info("FPSGO: %s", want ? "强制开(天玑帧感知)" : "还原");
-        }
+        auto read = [&] { return std::string(readSmallFile(fpsgoNode_).c_str()); };
+        auto write = [&](const std::string& value) {
+            return utils.FileWriteIfChangedBlocking(fpsgoNode_, value.c_str());
+        };
+        if (fpsgo_.update(on, read, write))
+            logger.Info("FPSGO: %s", on ? "强制开(天玑帧感知)" : "已归还原值");
     }
 
     // ── 相机保持(ASB V60 camera_hold) ──
@@ -2457,37 +2465,60 @@ public:
         return clusterHwMinKHz_[i] > 0 ? clusterHwMinKHz_[i] : 300000;
     }
 
-    // 把请求频率对齐到本簇可用频点中"不超过请求的最大值"。内核写 scaling_max_freq 时通常
-    // 会做同样的向下对齐；逐簇账本用对齐后的值作为期望值，避免把正常的 OPP 对齐误报成 pending。
-    // 频点表首次读取后缓存(开机内不变)；读不到或为空时原样返回请求值。
-    int snapToOpp(int cluster, int khz) {
-        if (cluster < 0 || cluster >= Config::kClusterCount || khz <= 0) return khz;
-        if (!clusterOppsLoaded_[cluster]) {
-            clusterOppsLoaded_[cluster] = true;
-            const int pol = Config::Policy::CpuPolicy[cluster];
-            if (pol >= 0) {
-                char p[256];
-                FastSnprintf(p, sizeof(p),
-                             "/sys/devices/system/cpu/cpufreq/policy%d/scaling_available_frequencies", pol);
-                const string_t s = readSmallFile(p);
-                const char* q = s.c_str();
-                while (q && *q) {
-                    while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') ++q;
-                    if (!*q) break;
-                    long v = 0;
-                    bool got = false;
-                    while (*q >= '0' && *q <= '9') { v = v * 10 + (*q - '0'); ++q; got = true; }
-                    if (got && v > 0 && v < 10000000) clusterOpps_[cluster].push_back((int)v);
-                    while (*q && *q != ' ' && *q != '\t' && *q != '\n' && *q != '\r') ++q;
-                }
-                std::sort(clusterOpps_[cluster].begin(), clusterOpps_[cluster].end());
-            }
+    // 缺表不永久缓存；超过一页的异常输出不能当作完整 OPP 表。
+    const std::vector<int>& cpuOppsFor(int cluster, int policy) {
+        auto& cache = cpuOpp_[cluster];
+        if (cache.policy != policy) {
+            cache = {};
+            cache.policy = policy;
         }
-        const std::vector<int>& v = clusterOpps_[cluster];
-        if (v.empty()) return khz;
-        auto it = std::upper_bound(v.begin(), v.end(), khz);
-        if (it == v.begin()) return v.front();
-        return *(it - 1);
+        const auto now = nowMs();
+        if (!cache.values.empty() || now < cache.retryAtMs) return cache.values;
+        cache.retryAtMs = now + 5000;
+        char path[160];
+        snprintf(path, sizeof(path),
+                 "/sys/devices/system/cpu/cpufreq/policy%d/scaling_available_frequencies", policy);
+        const int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return cache.values;
+        char data[4097];
+        size_t total = 0;
+        bool complete = false;
+        while (total < sizeof(data)) {
+            const auto n = read(fd, data + total, sizeof(data) - total);
+            if (n < 0 && errno == EINTR) continue;
+            if (n == 0) complete = true;
+            if (n <= 0) break;
+            total += static_cast<size_t>(n);
+        }
+        close(fd);
+        if (complete) cache.values = kin::parseCpuOpps({data, total});
+        return cache.values;
+    }
+
+    static int readCpuKHz(const char* path) {
+        const auto text = readSmallFile(path);
+        return kin::cpuKHz({text.data(), text.size()});
+    }
+
+    static bool runningCpuPolicy(int policy, Utils& io) {
+        char path[160];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpufreq/policy%d/affected_cpus", policy);
+        return io.FileStartsWithDigit(path);
+    }
+
+    kin::CpuCapResult checkCpuMax(int cluster, int policy, int expected, bool relaxOwned) {
+        char maxPath[160], minPath[160];
+        snprintf(maxPath, sizeof(maxPath), MaxFreqPath, policy);
+        snprintf(minPath, sizeof(minPath), MinFreqPath, policy);
+        int observed = -1;
+        auto read = [&] { return observed = readCpuKHz(maxPath); };
+        // No chmod and no min write here. Only a successful write followed by the
+        // expected readback can later let the FSM relax its own old ceiling.
+        auto write = [&](int value) {
+            if (readCpuKHz(minPath) > value || readCpuKHz(maxPath) != observed) return false;
+            return utils.FileWriteObservedOnce(maxPath, std::to_string(value));
+        };
+        return cpuOpp_[cluster].dynamicCap.enforce(expected, readCpuKHz(minPath), read, write, relaxOwned);
     }
 
     // FSM 直接写各簇频率上限(小核=cluster0, 大核=cluster1, 超大核=cluster2+)。governor 沿用已预置
@@ -2497,7 +2528,6 @@ public:
     void writeFsmCaps(const AutoFsm::Caps& c) {
         std::lock_guard<std::recursive_mutex> lk(applyMtx);
         utils.beginWriteBatch();
-        char bmx[16];
         const int bigHw = clusterHwMaxKHz(1);   // 大核簇硬件最高频, 供超大核等比缩放
         // 覆盖【所有】在线簇, 不只 cluster0/1: 三簇旗舰(8Gen2/3、天玑9300/9400 等)的超大核(prime,
         // index>=2)若不写 scaling_max, 在 primeAutoFsm 放开下限后会在负载下自由冲到硬件最高频,
@@ -2521,19 +2551,13 @@ public:
                     cap = c.maxB;   // 读不到 hw-max 则退回大核上限(至少不再放飞)
                 }
             }
-            // FSM 每拍只写频率上限，governor 一律留空：governor 的预置/切换由
-            // 换档(applyWithProfile)、primeAutoFsm、风驰交接负责。在这里再传一次，等于
-            // 每 2s 对每个簇做一遍"读后比较+可能写"，撞上内核 EBUSY 就会把瞬态读失败
-            // 误报成"调速器写入失败"并每拍刷屏（实测一次运行 67 分钟 1343 条）。
-            FastSnprintf(bmx, sizeof(bmx), "%d", cap);
-            FreqWriter(pol, string_t(), string_t(bmx), string_t());   // 空下限 + 空 governor
-            // 写后回读进入逐簇账本(只观测)：请求值与实际 scaling_max_freq 不一致时标 pending，
-            // 连续不一致累计 retry；回读低于请求且写入成功 → 可能是系统/温控收紧(external)。
-            char rp[256], rb[24] = {0};
-            FastSnprintf(rp, sizeof(rp),
-                         "/sys/devices/system/cpu/cpufreq/policy%d/scaling_max_freq", pol);
-            const int readback = readNodeTrim(rp, rb, sizeof(rb)) ? Fastatoi(rb) : -1;
-            autoMode_.setClusterLedger(i, cap, snapToOpp(i, cap), readback);
+            const int expected = kin::alignCpuLimits(cpuOppsFor(i, pol), -1, cap).maxKHz;
+            kin::CpuCapResult result{kin::CpuCapAction::Unreadable, -1};
+            const bool online = runningCpuPolicy(pol, utils);
+            if (online) result = checkCpuMax(i, pol, expected, true);
+            else cpuOpp_[i].dynamicCap.reset();
+            autoMode_.setClusterLedger(i, result.attempted ? expected : -1, expected, result.readback,
+                                         online, result.action == kin::CpuCapAction::FloorConflict);
         }
         utils.endWriteBatch();
         // 批次失败域位图：把日志里的 failed 节点归类成 caps/governor/gpu/cores/uclamp/sched，
@@ -3134,46 +3158,56 @@ public:
         return true;
     }
 
-    // 游戏档下 ORMS 常把 top-app cpuset 收窄（踢掉 6-7），事件驱动+幂等+节流矫正回全核
-    // 实时回读各簇 governor/min/max, 与上次写入值(配置目标)不符即清缓存强制重应用,
-    // 对抗 ROM/perf HAL 运行时改写。返回是否检测到漂移并已写回。
+    // 手动模式实时回读各簇。黑名单只撤画像、仍守全局上限；普通档逐节点纠偏。
+    // max 已被压得更低时不抬高，不靠权限锁和整档重写抢占。返回是否尝试纠偏。
     bool enforceState() {
         std::lock_guard<std::recursive_mutex> lk(applyMtx);
-        if (blacklistReleased) { restoreSchedParams(); return false; }
+        if (blacklistReleased && !autoActive_.load()) {
+            restoreSchedParams();
+            bool corrected = false;
+            for (int i = 0; i < kClusterCount; ++i) {
+                const int pol = Config::Policy::CpuPolicy[i];
+                const auto& target = Performances::MaxFreq[i];
+                if (pol < 0 || target.empty() || !runningCpuPolicy(pol, utils)) continue;
+                const int raw = kin::cpuKHz({target.data(), target.size()});
+                const int expected = kin::alignCpuLimits(cpuOppsFor(i, pol), -1, raw).maxKHz;
+                corrected |= checkCpuMax(i, pol, expected, false).attempted;
+            }
+            return corrected;
+        }
         // auto+FSM 接管中且无 App 画像: FSM 每 2s 自重写频率界, 此处不再纠偏(否则会写静态基础档与 FSM 打架)。
         if (autoActive_.load() &&
             Config::AppProfile::currentMatch.load() < 0) {
             return false;
         }
         char path[256], cur[64];
-        bool drift = false;
-        for (int i = 0; i < kClusterCount && !drift; i++) {
-            int p = Config::Policy::CpuPolicy[i];
-            if (p == -1) continue;
-            if (!lastGovernor[i].empty()) {
-                FastSnprintf(path, sizeof(path), GovernorPath, p);
-                if (readNodeTrim(path, cur, sizeof(cur)) && strcmp(cur, lastGovernor[i].c_str())) drift = true;
+        bool corrected = false;
+        for (int i = 0; i < kClusterCount; ++i) {
+            const int pol = Config::Policy::CpuPolicy[i];
+            if (pol < 0 || !runningCpuPolicy(pol, utils)) continue;
+            const auto limits = kin::alignCpuLimits(cpuOppsFor(i, pol),
+                kin::cpuKHz({lastMinFreq[i].data(), lastMinFreq[i].size()}),
+                kin::cpuKHz({lastMaxFreq[i].data(), lastMaxFreq[i].size()}));
+            if (!gamingGovActive_ && !lastGovernor[i].empty()) {
+                snprintf(path, sizeof(path), GovernorPath, pol);
+                if (readNodeTrim(path, cur, sizeof(cur)) && strcmp(cur, lastGovernor[i].c_str())) {
+                    corrected |= utils.FileWriteIfChangedBlocking(path, lastGovernor[i]);
+                }
             }
-            if (!drift && !lastMinFreq[i].empty()) {
-                FastSnprintf(path, sizeof(path), MinFreqPath, p);
-                if (readNodeTrim(path, cur, sizeof(cur)) && strcmp(cur, lastMinFreq[i].c_str())) drift = true;
+            // 只修发生漂移的节点；不能因为 min/governor 变化就重套整个画像、抬高外部 max。
+            if (!lastMinFreq[i].empty()) {
+                const int target = limits.minKHz;
+                char maxPath[160];
+                snprintf(maxPath, sizeof(maxPath), MaxFreqPath, pol);
+                snprintf(path, sizeof(path), MinFreqPath, pol);
+                const int live = readCpuKHz(path), ceiling = readCpuKHz(maxPath);
+                if (live >= 0 && ceiling > 0 && target >= 0 && target <= ceiling && live != target)
+                    corrected |= utils.FileWriteIfChangedBlocking(path, std::to_string(target).c_str());
             }
-            if (!drift && !lastMaxFreq[i].empty()) {
-                FastSnprintf(path, sizeof(path), MaxFreqPath, p);
-                if (readNodeTrim(path, cur, sizeof(cur)) && strcmp(cur, lastMaxFreq[i].c_str())) drift = true;
-            }
+            if (limits.maxKHz > 0)
+                corrected |= checkCpuMax(i, pol, limits.maxKHz, false).attempted;
         }
-        if (drift) {
-            logger.Debug("CPU 状态被外部改写 → 强制写回配置");
-            invalidateFreqCache();
-            applyWithProfile();
-            // applyWithProfile 用画像 governor(sugov_ext) 覆盖了 scx,
-            // 若游戏态调速器在位必须立即重切, 否则 ColorOS 改写后 scx 永久丢失
-            if (gamingGovActive_) {
-                applyGamingGov(true);
-            }
-        }
-        return drift;
+        return corrected;
     }
 
     // 游戏档下把"参考簇"(policy0, ROM 实际写入的风驰)的调速器复制到配置留空的其它在线簇。

@@ -209,32 +209,46 @@ install_cts_apk() {
         return 1
     fi
 
-    local packages pkg size result
-    # 模块 OTA 与 App 更新独立：保留已装 App，包括同 versionCode 的测试构建。
+    local packages size result installed_code embedded_code installed_info install_flag
     if packages=$(pm list packages --user 0 com.ktwo.kin 2>/dev/null); then
-        for pkg in $packages; do
-            if [ "$pkg" = 'package:com.ktwo.kin' ]; then
-                ui_print "  ✓ 保留已安装的 Kin App 和数据"
-                rm -f "$MODPATH/.kin_apk_pending" "$MODPATH/Kin_pending.apk" 2>/dev/null
+        if printf '%s\n' "$packages" | grep -qx 'package:com\.ktwo\.kin'; then
+            # 正式 261208：仅已知的旧版走原地升级，同版、较新版或版本不明均保留。
+            # 旧的 Recovery 首装队列也不能覆盖已经存在的 App。
+            rm -f "$MODPATH/.kin_apk_pending" "$MODPATH/Kin_pending.apk" 2>/dev/null
+            embedded_code=$(grep -m1 '^appVersionCode=' "$MODPATH/module.prop" 2>/dev/null || true)
+            embedded_code=${embedded_code#appVersionCode=}
+            installed_info=$(dumpsys package com.ktwo.kin 2>/dev/null | grep -m1 'versionCode=' || true)
+            installed_code=$(printf '%s\n' "$installed_info" | sed -n 's/^[[:space:]]*versionCode=\([0-9][0-9]*\)\([[:space:]].*\)\{0,1\}$/\1/p')
+            case "$embedded_code:$installed_code" in
+                :*|*:|*[!0-9:]*) ui_print "  ⚠️ App 版本不明，保留当前 App 和数据。"; return 0 ;;
+            esac
+            if ! [ "$installed_code" -lt "$embedded_code" ] 2>/dev/null; then
+                ui_print "  ✓ 已安装 Kin App versionCode=$installed_code（模块内置=$embedded_code），保留 App 与数据"
                 return 0
             fi
-        done
-        ui_print "[INFO] 首次安装内置 Kin 控制 APP..."
+            install_flag=-r
+            ui_print "[INFO] 更新 Kin App: $installed_code → $embedded_code；保留用户数据..."
+        else
+            # -R 拒绝在查询与安装之间出现的同包名 App；无版本元数据也可安全首装。
+            install_flag=-R
+            ui_print "[INFO] 首次安装内置 Kin 控制 APP..."
+        fi
         size=$(wc -c < "$APK") || return 1
-        # -R 由包管理器拒绝覆盖，即使在查询与安装之间有人装入了 App。
-        result=$(pm install -R --user 0 -S "$size" - < "$APK" 2>&1) \
-            || result=$(pm install -R --user 0 "$APK" 2>&1)
+        result=$(pm install "$install_flag" --user 0 -S "$size" - < "$APK" 2>&1) \
+            || result=$(pm install "$install_flag" --user 0 "$APK" 2>&1)
         case "$result" in
             Success|*INSTALL_FAILED_ALREADY_EXISTS*)
-                ui_print "  ✓ Kin App 已就绪，保留已有数据"
+                ui_print "  ✓ Kin App 已更新/安装，用户数据保留"
                 rm -f "$MODPATH/.kin_apk_pending" "$MODPATH/Kin_pending.apk" 2>/dev/null
                 return 0
                 ;;
             *INSTALL_FAILED_UPDATE_INCOMPATIBLE*|*INCONSISTENT_CERTIFICATES*|*'signatures do not match'*)
-                ui_print "  签名不一致，保留原 App 和数据。"
+                ui_print "  ⚠️ App 签名不匹配；原安装和用户数据未卸载，跳过更新。"
                 return 1
                 ;;
         esac
+        # Recovery 仅重试首装；升级失败不留下无限重试或意外补装的队列。
+        [ "$install_flag" = -R ] || return 1
     fi
 
     local pending="$MODPATH/Kin_pending.apk"

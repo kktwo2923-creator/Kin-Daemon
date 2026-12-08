@@ -19,6 +19,7 @@
 #include "Utils.hpp"
 #include "RuntimeHints.hpp"
 #include "Logger.hpp"
+#include "GpuLimitGuard.hpp"
 
 using namespace Config;
 
@@ -45,6 +46,12 @@ private:
     struct GpuPathCache { char path[128] = {0}; bool isHz = false; bool needsGov = false; bool valid = false; };
     GpuPathCache gpuMinCache_, gpuMaxCache_;
     std::mutex gpuPathMtx_;
+    // Mali min/max and OPP table share the selected devfreq directory and this lock.
+    char maliMinPath_[256] = {}, maliMaxPath_[256] = {}, maliOppPath_[256] = {};
+    kin::MaliOpps maliOpps_;
+    kin::MaliGpuLimitGuard maliGuard_;
+    std::chrono::steady_clock::time_point maliNextProbe_{}, maliNextOppRead_{};
+    bool maliSeen_ = false; // Stay on the Mali backend while its device is being re-probed.
 
     // kgsl 可用频点表硬件固定，探测一次后缓存。kgslAvailFreqs_/kgslAvailCount_ 由两个线程
     // (调度线程 gpuHwMaxMhz / GPU 守护线程 tryGpuPath)惰性初始化, 必须统一在 gpuPathMtx_ 下访问。
@@ -125,10 +132,10 @@ public:
         logger.Debug("Cpuset OK");
     }
 
-    bool writeSysfs(const char* path, const char* value, int valLen) {
+    bool writeSysfs(const char* path, const char* value, int valLen, bool compare = true) {
         if (!path || !value || valLen <= 0) return false;
         // GPU 节点有些只可写、不可读：只有明确读到相同值才跳过，读取失败仍照常写。
-        if (kin::compareNodeValue(path, std::string_view(value, static_cast<size_t>(valLen))) ==
+        if (compare && kin::compareNodeValue(path, std::string_view(value, static_cast<size_t>(valLen))) ==
             kin::NodeComparison::Equal) return true;
 
         // 新 SoC（如 SM8850）GPU sysfs 默认 0444，open 失败时 chmod 后重试
@@ -137,7 +144,9 @@ public:
             chmod(path, 0666);
             fd = open(path, O_WRONLY | O_CLOEXEC);
             if (fd < 0) {
-                logger.Debug("GPU sysfs 打开失败（已尝试 chmod）: %s errno=%d", path, errno);
+                const int error = errno;
+                logger.Debug("GPU sysfs 打开失败（已尝试 chmod）: %s errno=%d", path, error);
+                errno = error;
                 return false;
             }
         }
@@ -154,11 +163,13 @@ public:
         int totalLen = valLen + 1;
 
         ssize_t n = write(fd, buf, totalLen);
+        const int error = n < 0 ? errno : EIO;
         close(fd);
 
         if (n != totalLen) {
             logger.Debug("GPU sysfs 写入字节数不匹配: %s wrote=%zd expect=%d errno=%d",
-                         path, n, totalLen, errno);
+                         path, n, totalLen, error);
+            errno = error;
             return false;
         }
         return true;
@@ -348,20 +359,106 @@ public:
         return ok;
     }
 
-    // 联发科 Mali devfreq 地址前缀不固定，遍历 /sys/class/devfreq/ 找 ".mali" 节点
-    bool findMaliDevfreqPath(const char* which, char* outPath, size_t outLen) {
-        DIR* dir = opendir("/sys/class/devfreq/");
-        if (!dir) return false;
-        struct dirent* entry;
-        bool found = false;
-        while ((entry = readdir(dir)) != nullptr) {
-            if (entry->d_name[0] == '.') continue;
-            if (strstr(entry->d_name, ".mali") == nullptr) continue;
-            FastSnprintf(outPath, outLen, "/sys/class/devfreq/%s/%s", entry->d_name, which);
-            if (access(outPath, F_OK) == 0) { found = true; break; }
+    static bool missingMaliNode(int error) { return error == ENOENT || error == ENOTDIR; }
+
+    void invalidateMaliIfMissing(int error) {
+        if (!missingMaliNode(error)) return;
+        maliMinPath_[0] = maliMaxPath_[0] = maliOppPath_[0] = '\0';
+        maliOpps_ = {};
+        maliGuard_ = {};
+        maliNextOppRead_ = {};
+        maliNextProbe_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    }
+
+    // Called with gpuPathMtx_. True means Mali owns this backend, including a
+    // bounded recovery window with no selected nodes. Never fall through to KGSL.
+    bool selectMaliLocked() {
+        if (maliMaxPath_[0]) return true;
+        const auto now = std::chrono::steady_clock::now();
+        if (now < maliNextProbe_) return maliSeen_;
+        maliNextProbe_ = now + std::chrono::seconds(30);
+        const auto select = [&](const char* name) {
+            int n = snprintf(maliOppPath_, sizeof(maliOppPath_), "/sys/class/devfreq/%s/available_frequencies", name);
+            if (n <= 0 || static_cast<size_t>(n) >= sizeof(maliOppPath_)) {
+                maliOppPath_[0] = '\0';
+                return false;
+            }
+            snprintf(maliMaxPath_, sizeof(maliMaxPath_), "/sys/class/devfreq/%s/max_freq", name);
+            snprintf(maliMinPath_, sizeof(maliMinPath_), "/sys/class/devfreq/%s/min_freq", name);
+            for (const char* path : {maliMaxPath_, maliMinPath_, maliOppPath_}) {
+                if (access(path, F_OK) != 0 && missingMaliNode(errno)) {
+                    maliMinPath_[0] = maliMaxPath_[0] = maliOppPath_[0] = '\0';
+                    return false;
+                }
+            }
+            // EACCES/EBUSY are not evidence that this instance disappeared.
+            // Keep this group and let conservative readback handling retry it.
+            maliSeen_ = true;
+            maliOpps_ = {};
+            maliNextOppRead_ = {};
+            maliGuard_ = {};
+            return true;
+        };
+        if (DIR* dir = opendir("/sys/class/devfreq/")) {
+            while (const auto* entry = readdir(dir)) {
+                const std::string_view name(entry->d_name);
+                if (name.size() > 5 && name.ends_with(".mali") && select(entry->d_name)) break;
+            }
+            closedir(dir);
         }
-        closedir(dir);
-        return found;
+        if (maliMaxPath_[0] || select("13000000.mali") || select("13040000.mali")) return true;
+        return maliSeen_;
+    }
+
+    size_t readMaliText(const char* path, char* buf, size_t size) {
+        if (!path[0]) return 0; // Do not extend the probe backoff on an empty selection.
+        const int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) { invalidateMaliIfMissing(errno); return 0; }
+        ssize_t n;
+        do { n = read(fd, buf, size); } while (n < 0 && errno == EINTR);
+        const int error = n < 0 ? errno : 0;
+        close(fd);
+        invalidateMaliIfMissing(error);
+        return n > 0 && static_cast<size_t>(n) < size ? static_cast<size_t>(n) : 0;
+    }
+
+    const kin::MaliOpps& maliOppsLocked() {
+        const auto now = std::chrono::steady_clock::now();
+        if (!maliOpps_.count && now >= maliNextOppRead_) {
+            maliNextOppRead_ = now + std::chrono::seconds(30);
+            char buf[4097];
+            maliOpps_.parse({buf, readMaliText(maliOppPath_, buf, sizeof(buf))});
+        }
+        return maliOpps_;
+    }
+
+    kin::GpuHz readMaliLocked(bool maximum) {
+        const char* path = maximum ? maliMaxPath_ : maliMinPath_;
+        char buf[64];
+        return kin::parseGpuHz({buf, readMaliText(path, buf, sizeof(buf))});
+    }
+
+    bool applyMaliLocked(int mhzMin, int mhzMax) {
+        return maliGuard_.apply(mhzMin, mhzMax, maliOppsLocked(),
+            [this](bool max) { return readMaliLocked(max); },
+            [this](bool max, kin::GpuHz hz) {
+                const char* path = max ? maliMaxPath_ : maliMinPath_;
+                if (!path[0]) return false;
+                char buf[32];
+                const int len = snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(hz));
+                const bool wrote = writeSysfs(path, buf, len, false);
+                if (!wrote) invalidateMaliIfMissing(errno);
+                return wrote;
+            });
+    }
+
+    // Explicit profile/config changes use the same verified release rule as FSM
+    // changes, not a blind write of a higher cap over a tighter live value.
+    bool applyMaliIfSelected(int mhzMin, int mhzMax) {
+        std::lock_guard<std::mutex> lk(gpuPathMtx_);
+        if (!selectMaliLocked()) return false;
+        applyMaliLocked(mhzMin, mhzMax);
+        return true;
     }
 
     // 写成功则记入缓存，后续直写该节点
@@ -384,18 +481,6 @@ public:
                 return true;
             gpuMaxCache_.valid = false; // 节点失效，重走级联探测
         }
-
-        // 联发科 Mali：动态探测前缀，再固定地址兜底
-        {
-            char maliPath[128];
-            if (findMaliDevfreqPath("max_freq", maliPath, sizeof(maliPath)) &&
-                tryGpuPathCache(gpuMaxCache_, maliPath, mhzMax, true, false, "max"))
-                return true;
-        }
-        if (tryGpuPathCache(gpuMaxCache_, "/sys/class/devfreq/13000000.mali/max_freq", mhzMax, true, false, "max"))
-            return true;
-        if (tryGpuPathCache(gpuMaxCache_, "/sys/class/devfreq/13040000.mali/max_freq", mhzMax, true, false, "max"))
-            return true;
 
         // SM8850+ 新内核 devfreq 挂载在 /sys/class/devfreq/<addr>.qcom,kgsl-3d0/，旧软链可能不存在
         if (tryGpuPathCache(gpuMaxCache_, "/sys/class/devfreq/3d00000.qcom,kgsl-3d0/max_freq",
@@ -436,17 +521,6 @@ public:
                 return true;
             gpuMinCache_.valid = false;
         }
-
-        {
-            char maliPath[128];
-            if (findMaliDevfreqPath("min_freq", maliPath, sizeof(maliPath)) &&
-                tryGpuPathCache(gpuMinCache_, maliPath, mhzMin, true, false, "min"))
-                return true;
-        }
-        if (tryGpuPathCache(gpuMinCache_, "/sys/class/devfreq/13000000.mali/min_freq", mhzMin, true, false, "min"))
-            return true;
-        if (tryGpuPathCache(gpuMinCache_, "/sys/class/devfreq/13040000.mali/min_freq", mhzMin, true, false, "min"))
-            return true;
 
         if (tryGpuPathCache(gpuMinCache_, "/sys/class/devfreq/3d00000.qcom,kgsl-3d0/min_freq",
                        mhzMin, true, true, "min"))
@@ -584,6 +658,7 @@ public:
         int mhzMax = Fastatoi(GpuFreq::max_freq.c_str());
 
         if (mhzMin <= 0 && mhzMax <= 0) return;
+        if (applyMaliIfSelected(mhzMin, mhzMax)) return;
         if (mhzMin > 0 && mhzMax > 0 && mhzMin > mhzMax) mhzMin = mhzMax;   // 防 min>max 倒挂
 
         bool minOk = true;
@@ -619,6 +694,7 @@ public:
         int mhzMax = Fastatoi(customMax.c_str());
 
         if (mhzMin <= 0 && mhzMax <= 0) return;
+        if (applyMaliIfSelected(mhzMin, mhzMax)) return;
         if (mhzMin > 0 && mhzMax > 0 && mhzMin > mhzMax) mhzMin = mhzMax;   // 防 min>max 倒挂
 
         bool minOk = true;
@@ -650,6 +726,12 @@ public:
         std::lock_guard<std::mutex> lk(gpuPathMtx_);
         cached = gpuHwMaxMhz_.load(std::memory_order_relaxed);
         if (cached > 0) return cached;
+        if (selectMaliLocked()) {
+            // max_freq is live, NOT a hardware constant. Round the true maximum
+            // up when returning integer MHz so 100% can select that exact OPP.
+            const auto hz = maliOppsLocked().floor(10000000000LL);
+            return static_cast<int>((hz + kin::kGpuHzPerMhz - 1) / kin::kGpuHzPerMhz);
+        }
         if (kgslAvailCount_ < 0) kgslAvailCount_ = readKgslAvailableFreqs(kgslAvailFreqs_);
         int maxv = 0;
         for (int i = 0; i < kgslAvailCount_; i++)
@@ -677,6 +759,8 @@ public:
     int gpuHwMinMhz() {
         // 与 gpuHwMaxMhz 共享频点表, 必须在 gpuPathMtx_ 下惰性初始化(防并发填表撕裂)。
         std::lock_guard<std::mutex> lk(gpuPathMtx_);
+        if (selectMaliLocked())
+            return static_cast<int>(maliOppsLocked().ceil(1) / kin::kGpuHzPerMhz);
         if (kgslAvailCount_ < 0) kgslAvailCount_ = readKgslAvailableFreqs(kgslAvailFreqs_);
         int minv = 0;
         for (int i = 0; i < kgslAvailCount_; i++)
@@ -699,6 +783,17 @@ public:
 
     // 回读当前 GPU 最高频(MHz), 与 readCurrentGpuMinMhz 对称; 供守护检测 max 被 ROM 顶高后立即纠正。
     int readCurrentGpuMaxMhz() {
+        {
+            std::lock_guard<std::mutex> lk(gpuPathMtx_);
+            if (selectMaliLocked()) {
+                const auto hz = readMaliLocked(true);
+                return hz ? static_cast<int>(hz / kin::kGpuHzPerMhz) : -1;
+            }
+        }
+        return readLegacyGpuMaxMhz();
+    }
+
+    int readLegacyGpuMaxMhz() {
         static constexpr const char* mhzPath = "/sys/class/kgsl/kgsl-3d0/max_clock_mhz"; // 高通 kgsl, MHz
         const char* cached = gpuMaxReadPath_.load(std::memory_order_relaxed);
         if (cached) {
@@ -723,6 +818,17 @@ public:
     // 回读当前 GPU 最低频(MHz)。OnePlus 等 ROM 的 GPU 管理会周期性覆盖 min,
     // 守护据此判断是否被改动并立即纠正。读不到返回 -1。
     int readCurrentGpuMinMhz() {
+        {
+            std::lock_guard<std::mutex> lk(gpuPathMtx_);
+            if (selectMaliLocked()) {
+                const auto hz = readMaliLocked(false);
+                return hz ? static_cast<int>(hz / kin::kGpuHzPerMhz) : -1;
+            }
+        }
+        return readLegacyGpuMinMhz();
+    }
+
+    int readLegacyGpuMinMhz() {
         static constexpr const char* mhzPath = "/sys/class/kgsl/kgsl-3d0/min_clock_mhz"; // 高通 kgsl, MHz
         // 缓存有效节点：稳态每次回读只 open 一个节点，不重复探测 4 条路径。
         // 单 atomic 指针即可，是否 MHz 由指针身份(== mhzPath)推导，避免双字段撕裂。
@@ -773,7 +879,7 @@ public:
         if (!GpuFreq::enabled.load()) return;
 
         // 自适应轮询：1s 快轮询防御 ROM(风驰/perfd)覆盖；连续 kStableN 次回读无漂移则
-        // 退避一级(+1s, 上限 3s)；检测到漂移/目标变化立即恢复 1s。兜底强制重写仍按 ~10s。
+        // 退避一级(+1s, 上限 3s)；Mali 不强写，旧 KGSL 路径仍保留 ~10s 兜底。
         constexpr int kFastMs  = 1000;   // 亮屏
         constexpr int kMaxMs   = 3000;
         constexpr int kIdleFastMs = 10000;  // 息屏: GPU 无负载、FSM 目标 120s 才变, 1s 回读纯空转
@@ -803,7 +909,31 @@ public:
             if (intervalMs < fastMs) intervalMs = fastMs;
             if (intervalMs > maxMs)  intervalMs = maxMs;
 
-            if (mhzMin <= 0 && mhzMax <= 0) {
+            bool mali = false;
+            bool maliCorrected = false;
+            {
+                std::lock_guard<std::mutex> gpuLock(gpuPathMtx_);
+                if (selectMaliLocked()) {
+                    mali = true;
+                    mhzMin = GpuFreq::min_mhz.load(std::memory_order_relaxed);
+                    mhzMax = GpuFreq::max_mhz.load(std::memory_order_relaxed);
+                    if (GpuFreq::enabled.load(std::memory_order_relaxed) && (mhzMin > 0 || mhzMax > 0))
+                        maliCorrected = applyMaliLocked(mhzMin, mhzMax);
+                }
+            }
+            if (mali) {
+                // Only actual corrections/target changes reset the backoff. There
+                // is deliberately no elapsed-time rewrite for a Mali cap.
+                if (maliCorrected || mhzMin != lastTargetMin || mhzMax != lastTargetMax) {
+                    intervalMs = fastMs;
+                    stableCount = 0;
+                } else if (intervalMs < maxMs && ++stableCount >= kStableN) {
+                    intervalMs = (intervalMs + fastMs > maxMs) ? maxMs : intervalMs + fastMs;
+                    stableCount = 0;
+                }
+                lastTargetMin = mhzMin;
+                lastTargetMax = mhzMax;
+            } else if (mhzMin <= 0 && mhzMax <= 0) {
                 intervalMs   = kFastMs;
                 stableCount  = 0;
                 sinceForceMs = 0;
@@ -814,7 +944,7 @@ public:
                 // 与目标比会永远不等被误判为漂移, 守护永不退避、每秒空写。applied<=0 时回退用目标(尚未应用过)。
                 bool drifted = false;
                 if (mhzMin > 0) {
-                    int cur = readCurrentGpuMinMhz();
+                    int cur = readLegacyGpuMinMhz();
                     int applied = appliedGpuMinMhz_.load(std::memory_order_relaxed);
                     int ref = (applied > 0) ? applied : mhzMin;
                     if (cur > 0 && cur != ref) drifted = true;
@@ -822,7 +952,7 @@ public:
                 // 原实现只查 min 漂移, 不查 max → ROM 顶高 GPU max 后只能等 ~10s 兜底才纠回,
                 // FSM 每状态 GPU 上限(空闲压低)被架空。补上 max 漂移检测, 1s 内纠正。
                 if (!drifted && mhzMax > 0) {
-                    int curMax = readCurrentGpuMaxMhz();
+                    int curMax = readLegacyGpuMaxMhz();
                     int applied = appliedGpuMaxMhz_.load(std::memory_order_relaxed);
                     int ref = (applied > 0) ? applied : mhzMax;
                     if (curMax > 0 && curMax != ref) drifted = true;

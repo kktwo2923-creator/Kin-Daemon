@@ -63,14 +63,15 @@ The App must show `stale` when `timestamp` is older than its freshness threshold
 | `model_persist_errno` | integer | 落盘失败时的 errno；成功为 0。 |
 | `model_samples` | integer | 本代累计会话样本数（饱和计数）。样本数不代表效果评分。 |
 | `policy<N>_cluster` | integer | 该 policy 对应的内部簇序号。 |
-| `policy<N>_request_khz` | kHz | 本拍请求写入 `scaling_max_freq` 的值（-1=本拍未写）。 |
-| `policy<N>_expected_khz` | kHz | 请求值按本簇 `scaling_available_frequencies` 向下对齐后的期望频点（内核通常把非 OPP 请求落到较低档，这是正常行为）。 |
-| `policy<N>_readback_khz` | kHz | 写后立即回读的 `scaling_max_freq`（-1=读失败/簇离线）。 |
-| `policy<N>_pending` | 0/1 | 回读与**期望 OPP** 不一致。1 表示尚未确认，不代表失败。 |
-| `policy<N>_retry` | integer | 连续未确认次数；回读一致即清零。 |
-| `policy<N>_write_ok` | 0/1 | 回读值等于期望 OPP。 |
-| `policy<N>_offline` | 0/1 | 该簇整簇离线（`affected_cpus` 为空），本轮没有可写对象；离线时 `pending` 恒为 0、`retry` 不累计。 |
-| `policy<N>_external` | 0/1 | 回读低于期望 OPP，可能被系统/温控/其他模块收紧。 |
+| `policy<N>_request_khz` | kHz | 本拍向 `scaling_max_freq` 提交的对齐值（-1=本拍未尝试写）。 |
+| `policy<N>_expected_khz` | kHz | 本拍上限对齐到 `scaling_available_frequencies` 后的目标；表缺失时使用原目标。 |
+| `policy<N>_readback_khz` | kHz | 本拍实际读出的 `scaling_max_freq`；写入后重读（-1=读失败/簇未确认在线）。 |
+| `policy<N>_pending` | 0/1 | 在线时回读高于目标或无法确认；低于目标的上限不算待确认。 |
+| `policy<N>_retry` | integer | 连续待确认拍数，非实际 write 次数。 |
+| `policy<N>_write_ok` | 0/1 | 回读值等于期望 OPP；不代表本拍执行了写入。 |
+| `policy<N>_offline` | 0/1 | `affected_cpus` 未确认有在线 CPU；该拍不写，`pending` 恒为 0。 |
+| `policy<N>_external` | 0/1 | 回读低于期望 OPP，可能是系统/温控/其他限制，也可能是前一拍残留；不能识别写入者。 |
+| `policy<N>_floor_conflict` | 0/1 | 读取的最低频高于本拍目标，FSM 不写最低频也不强压该上限。 |
 | `cluster_ledger_seq` | integer | 账本更新序号；用于判断两个快照之间账本是否变化。 |
 
 `takeover_failed_mask` 只描述**上一批写入结果**，不是恢复位图；恢复是否完成仍以 `restore_*` 账本与后续读取为准。

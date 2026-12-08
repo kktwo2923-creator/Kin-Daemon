@@ -31,6 +31,8 @@ class PackTests(unittest.TestCase):
         (self.module / "Kinetic").write_bytes(b"stale binary")
         (self.module / "module.prop").write_bytes(b"id=Kin\r\nversionCode=1\r\n")
         (self.module / "service.sh").write_bytes(b"#!/system/bin/sh\r\necho test\r\n")
+        self.lock = (ROOT / "magisk/kinetic_lock.sh").read_bytes()
+        (self.module / "kinetic_lock.sh").write_bytes(self.lock)
         self.binary = bytearray(64)
         self.binary[:6] = b"\x7fELF\x02\x01"
         self.binary[18:20] = (183).to_bytes(2, "little")
@@ -59,8 +61,17 @@ class PackTests(unittest.TestCase):
             self.assertIn(b"versionCode=123\n", z.read("module.prop"))
             self.assertEqual(stat.S_IMODE(z.getinfo("Kinetic").external_attr >> 16), 0o755)
             self.assertEqual(stat.S_IMODE(z.getinfo("service.sh").external_attr >> 16), 0o755)
+            self.assertEqual(z.namelist().count("kinetic_lock.sh"), 1)
+            self.assertEqual(z.read("kinetic_lock.sh"), self.lock.replace(b"\r\n", b"\n"))
+            self.assertEqual(stat.S_IMODE(z.getinfo("kinetic_lock.sh").external_attr >> 16), 0o755)
         self.assertEqual((self.module / "Kinetic").read_bytes(), b"stale binary")
         self.assertIn(b"versionCode=1", (self.module / "module.prop").read_bytes())
+
+    def test_missing_lock_preserves_previous_archive(self):
+        self.archive.write_bytes(b"previous archive")
+        (self.module / "kinetic_lock.sh").unlink()
+        self.assertFalse(pack.pack_magisk())
+        self.assertEqual(self.archive.read_bytes(), b"previous archive")
 
     def test_missing_build_never_uses_committed_binary(self):
         (self.output / "Kinetic").unlink()

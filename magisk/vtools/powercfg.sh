@@ -1,14 +1,42 @@
 #!/system/bin/sh
+read_mode() {
+    [ -e "$1" ] || return 0
+    raw=$(head -n 1 "$1" 2>/dev/null) || return 1
+    bom=$(printf '\357\273\277')
+    printf '%s\n' "${raw#"$bom"}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr 'A-Z' 'a-z'
+}
+
+audit_blocked() {
+    # 只留最后一条不同的冲突请求，供日志页定位兼容入口；不记录包名、参数之外的内容。
+    audit="$dir/mode-bridge.log"
+    entry="source=compat action=blocked current=auto requested=$1"
+    case "$(head -n 1 "$audit" 2>/dev/null)" in *" $entry") return 0 ;; esac
+    at="$audit.$$.tmp"
+    if ! { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$entry" > "$at" && mv -f "$at" "$audit"; } 2>/dev/null; then
+        rm -f "$at" 2>/dev/null
+    fi
+    return 0
+}
+
 switch_mode() {
-    # 原子替换: 直接 `> mode.txt` 会先截断, 守护的 inotify 消费方可能读到空文件
-    # 而按 balance 回退(切档瞬间抖一下)。与 App / service.sh 的写法保持一致。
+    # Scene 等兼容入口负责手动档。正在运行智能档时，不接受兼容入口的普通档请求。
+    # KinAPP 的显式切档仍直接写模式文件，关闭智能后 Scene 也可照常使用。
     dir=/sdcard/Android/Kin
     mkdir -p "$dir" 2>/dev/null || return 1
-    # 内容没变就不动文件: 开机时 service.sh 会以当前档调一次 switch_mode, 每次都 mv 会让
-    # mode.txt 拿到全新 mtime, 从而在"mode.txt vs perapp * 谁最后写"的裁决里永远赢。
-    [ "$(cat "$dir/mode.txt" 2>/dev/null)" = "$1" ] && return 0
-    printf '%s\n' "$1" > "$dir/mode.txt.vt.tmp" 2>/dev/null || return 1
-    mv -f "$dir/mode.txt.vt.tmp" "$dir/mode.txt" 2>/dev/null
+    mode="$dir/mode.txt"
+    current=$(read_mode "$mode") || return 1
+    [ "$current" = "$1" ] && return 0
+    if [ "$current" = auto ]; then audit_blocked "$1"; return 0; fi
+
+    tmp="$mode.vt.$$.tmp"
+    if ! printf '%s\n' "$1" > "$tmp" 2>/dev/null; then rm -f "$tmp" 2>/dev/null; return 1; fi
+    # 在提交前再读一次，减少旧兼容请求和刚开启智能档同时到达时的窗口。
+    if ! current=$(read_mode "$mode"); then rm -f "$tmp" 2>/dev/null; return 1; fi
+    if [ "$current" = "$1" ]; then rm -f "$tmp" 2>/dev/null; return 0; fi
+    if [ "$current" = auto ]; then rm -f "$tmp" 2>/dev/null; audit_blocked "$1"; return 0; fi
+    if mv -f "$tmp" "$mode" 2>/dev/null; then return 0; fi
+    rm -f "$tmp" 2>/dev/null
+    return 1
 }
 
 case "$1" in

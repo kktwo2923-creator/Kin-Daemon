@@ -401,6 +401,7 @@ public:
     // 不改变 alpha 数值、不重置学习 —— 换代语义先只做"标记 + 计数"，是否清样本留给后续版本。
     void noteConfigApplied() {
         std::lock_guard<std::recursive_mutex> lk(mtx_);
+        applyThermalPathConfig();
         ensureInit();
         const unsigned long long h = learningConfigHash();
         if (modelMeta_.onConfigApplied(h)) {
@@ -502,23 +503,20 @@ public:
         if (has("/proc/sys/")) m |= kMaskSched;
         return m;
     }
-    // 逐簇账本：只记录请求/期望 OPP/回读/待确认/外部限制，不参与决策。
-    // expectedKHz 是请求经"本簇可用频点向下对齐"后的值：内核通常会把非 OPP 请求落到
-    // 最近的较低频点，这是正常行为，不能算 pending；只有回读低于期望值才视为外部收紧。
-    void setClusterLedger(int idx, int requestKHz, int expectedKHz, int readbackKHz) {
+    // 账本仅观测：回读更低不代表已经知道写入者，也不使下一拍跳过实时比较。
+    void setClusterLedger(int idx, int requestKHz, int expectedKHz, int readbackKHz,
+                          bool online, bool floorConflict) {
         if (idx < 0 || idx >= Config::kClusterCount) return;
         ClusterLedger& e = clusterLedger_[idx];
         e.requestKHz  = requestKHz;
         e.expectedKHz = expectedKHz;
         e.readbackKHz = readbackKHz;
-        // 簇整簇离线(affected_cpus 为空)时读不到 scaling_max_freq，这不是"待确认"，
-        // 而是本轮没有可写对象：单独标 offline，且不累计 retry，避免把离线簇误报成写失败。
-        e.offline = (readbackKHz <= 0);
-        const bool ok = (!e.offline && expectedKHz > 0 && readbackKHz == expectedKHz);
-        e.writeOk  = ok;
-        e.pending  = (!e.offline && !ok);
-        e.external = (!e.offline && expectedKHz > 0 && readbackKHz < expectedKHz);
-        if (e.offline || ok) e.retry = 0;
+        e.offline = !online;
+        e.floorConflict = floorConflict;
+        e.writeOk  = online && expectedKHz > 0 && readbackKHz == expectedKHz;
+        e.external = online && expectedKHz > 0 && readbackKHz > 0 && readbackKHz < expectedKHz;
+        e.pending = online && expectedKHz > 0 && !e.writeOk && !e.external;
+        if (!e.pending) e.retry = 0;
         else if (e.retry < 65535) ++e.retry;
         ++clusterSeq_;
     }
@@ -613,6 +611,7 @@ public:
                 status += "policy" + std::to_string(pol) + "_write_ok=" + (e.writeOk ? "1" : "0") + "\n";
                 status += "policy" + std::to_string(pol) + "_offline=" + (e.offline ? "1" : "0") + "\n";
                 status += "policy" + std::to_string(pol) + "_external=" + (e.external ? "1" : "0") + "\n";
+                status += "policy" + std::to_string(pol) + "_floor_conflict=" + (e.floorConflict ? "1" : "0") + "\n";
             }
             status += "cluster_ledger_seq=" + std::to_string(clusterSeq_) + "\n";
             // 当前实际绑定的画像名(通篇检测 #15): App 之前只能看到"跟随全局",
@@ -641,6 +640,8 @@ public:
     // 启动时输出只读能力摘要，供 App 区分设备不支持与运行时失败。
     // 仅探测固定节点，不执行任何写入；单项缺失不会影响调度启动。
     void writeCapabilities() {
+        // Schedule 在加载初始配置后、启动工作线程前调用；后续由 noteConfigApplied 更新。
+        applyThermalPathConfig();
         mkdir(kAiDir, 0755);
         std::string out;
         out += "schema_version=1\n";
@@ -838,7 +839,9 @@ private:
     // 信任权重 ×100 (CLEAN/PARTIAL/NOISY/DIRTY)
     enum Trust { TW_DIRTY = 0, TW_NOISY = 15, TW_PARTIAL = 40, TW_CLEAN = 100 };
 
-    char thermalNodes_[8][256] = {};
+    friend struct AutoModeThermalTest;  // 主机夹具直接验证采样与 fd 槽
+    char thermalNodes_[Soc::kCpuThermalCapacity][64] = {};   // 系统自动探测路径
+    std::string thermalOverridePath_;                       // 已应用配置，不在采样线程读取全局字符串
     int  thermalCount_  = 0;
     bool thermalProbed_ = false;
     // 皮肤/外壳温传感器: 按优先级择一【最佳且经校验】的物理 zone(非子串+max), only-if-exists。
@@ -901,6 +904,7 @@ private:
         bool           writeOk     = false;
         bool           external    = false;
         bool           offline     = false;
+        bool           floorConflict = false;
     };
     ClusterLedger    clusterLedger_[Config::kClusterCount];
     unsigned long long clusterSeq_ = 0;
@@ -1637,7 +1641,10 @@ private:
     int curAppCategory_ = -1;
     std::string publishedFgName_, publishedFgSource_;
     int publishedFgCategory_ = -2;
-    static constexpr int kFdSlots = 21;   // slot 0-15 见各读取函数; slot 16 FAS measured_fps; slot 17 headroom; slot 18 皮肤/外壳温; slot 19 加权负载 /proc/stat; slot 20 PSI
+    // slot 8..20 保留现有 GPU、电池、负载、背光、FAS、headroom、皮肤及 PSI 等采样槽。
+    // CPU 温度只用 slot 21..44；缓存按 slot 索引，不能复用其它采样槽。
+    static constexpr int kThermalSlotBase = 21;
+    static constexpr int kFdSlots = kThermalSlotBase + Soc::kCpuThermalCapacity;
     int  cachedFd_[kFdSlots];
     const char* gpuPath_ = nullptr;
     const char* curPath_ = nullptr;
@@ -1732,6 +1739,7 @@ private:
     }
 
     ssize_t preadFd(int slot, const char* path, char* buf, size_t cap) {
+        if (slot < 0 || slot >= kFdSlots || cap < 2) return 0;
         std::lock_guard<std::recursive_mutex> lk(mtx_);   // fd 缓存跨线程安全
         if (!fdInit_) { for (int i = 0; i < kFdSlots; i++) cachedFd_[i] = -1; fdInit_ = true; }
         int fd = cachedFd_[slot];
@@ -2119,41 +2127,69 @@ private:
         if (c <= 0 || c > 120) return -1;
         return (int)c;
     }
+    // 配置所有者调用：启动工作线程前，或热重载持 mtx_ 时。
+    void applyThermalPathConfig() {
+        const char* path = Config::AutoMode::thermal_path.c_str();
+        if (thermalOverridePath_ == path) return;
+        thermalOverridePath_ = path;
+        if (fdInit_) {
+            for (int slot = kThermalSlotBase; slot < kFdSlots; ++slot) {
+                if (cachedFd_[slot] >= 0) close(cachedFd_[slot]);
+                cachedFd_[slot] = -1;
+            }
+        }
+        thermalProbed_ = false;
+        thermalCount_ = 0;
+        // 不把旧来源的温度基线用于新节点（也不把旧值当作新路径的失败回退）。
+        lastGoodTemp_ = -1;
+        tempSpikeStreak_ = 0;
+    }
     void probeThermal() {
         thermalProbed_ = true;
-        thermalCount_  = 0;
-        if (!Config::AutoMode::thermal_path.empty()) {
-            snprintf(thermalNodes_[0], sizeof(thermalNodes_[0]), "%s",
-                     Config::AutoMode::thermal_path.c_str());
+        if (!thermalOverridePath_.empty()) {
             thermalCount_ = 1;
             return;
         }
-        for (int z = 0; z < 60 && thermalCount_ < 8; z++) {
-            char tp[256], typ[64];
+        struct Candidate { int zone, priority; } selected[Soc::kCpuThermalCapacity];
+        thermalCount_ = 0;
+        for (int z = 0; z < Soc::kCpuThermalZoneLimit; ++z) {
+            char tp[64], typ[64];
             snprintf(tp, sizeof(tp), "/sys/class/thermal/thermal_zone%d/type", z);
-            int fd = open(tp, O_RDONLY | O_CLOEXEC);
+            const int fd = open(tp, O_RDONLY | O_CLOEXEC);
             if (fd < 0) continue;
-            ssize_t n = read(fd, typ, sizeof(typ) - 1);
+            const ssize_t n = read(fd, typ, sizeof(typ) - 1);
             close(fd);
             if (n <= 0) continue;
             typ[n] = '\0';
-            for (ssize_t i = 0; i < n; i++) typ[i] = (char)tolower((unsigned char)typ[i]);
-            bool match = false;   // 关键字列表见 Soc 适配层
-            for (const char* const* kk = Soc::kThermalKeywords; *kk; ++kk)
-                if (strstr(typ, *kk)) { match = true; break; }
-            if (!match) continue;
-            snprintf(thermalNodes_[thermalCount_], sizeof(thermalNodes_[0]),
-                     "/sys/class/thermal/thermal_zone%d/temp", z);
-            thermalCount_++;
+            for (ssize_t i = 0; i < n; ++i) typ[i] = (char)tolower((unsigned char)typ[i]);
+            const int priority = Soc::cpuThermalPriority(typ);
+            if (priority < 0) continue;
+
+            // 扫完整个编号范围。按优先级、再按 zone 编号留前 24 个；晚出现的大核可挤掉普通候选。
+            int pos = thermalCount_;
+            while (pos > 0 && priority > selected[pos - 1].priority) --pos;
+            if (pos == Soc::kCpuThermalCapacity) continue;
+            snprintf(tp, sizeof(tp), "/sys/class/thermal/thermal_zone%d/temp", z);
+            const int tempFd = open(tp, O_RDONLY | O_CLOEXEC);
+            if (tempFd < 0) continue;   // 只有 type 没有可打开的 temp 不占采样槽
+            close(tempFd);
+            if (thermalCount_ < Soc::kCpuThermalCapacity) ++thermalCount_;
+            for (int i = thermalCount_ - 1; i > pos; --i) selected[i] = selected[i - 1];
+            selected[pos] = {z, priority};
         }
-        logger_.Info("自动模式: 探测到 %d 个 CPU 温度节点", thermalCount_);
+        for (int i = 0; i < thermalCount_; ++i) {
+            snprintf(thermalNodes_[i], sizeof(thermalNodes_[i]),
+                     "/sys/class/thermal/thermal_zone%d/temp", selected[i].zone);
+        }
+        logger_.Info("自动模式: 选用 %d 个 CPU 温度节点", thermalCount_);
     }
     int readCpuTempC() {
         if (!thermalProbed_) probeThermal();
         // 取最高与次高两路有效读数(用于尖峰交叉校验)
         int max1 = -1, max2 = -1;
-        for (int i = 0; i < thermalCount_; i++) {
-            bool ok; long raw = readFdLong(i, thermalNodes_[i], ok);   // slot 0..7
+        for (int i = 0; i < thermalCount_; ++i) {
+            const char* path = thermalOverridePath_.empty() ? thermalNodes_[i] : thermalOverridePath_.c_str();
+            bool ok; long raw = readFdLong(kThermalSlotBase + i, path, ok);
             if (!ok) continue;
             int c = normTemp(raw);
             if (c < 0) continue;

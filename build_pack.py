@@ -277,6 +277,9 @@ def pack_magisk():
                     or path.suffix in (".log", ".tmp", ".bak") or path.name == "Kin_pending.apk"):
                 continue
             files[name] = path.read_bytes()
+        # The default source walk already includes this tracked helper; reject incomplete staging trees.
+        if not files.get("kinetic_lock.sh"):
+            raise ValueError("module is missing kinetic_lock.sh")
         files[BINARY_NAME] = binary
         apk = os.environ.get("KIN_APK") or os.environ.get("CTS_APK")
         if apk:

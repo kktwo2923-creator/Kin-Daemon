@@ -20,6 +20,7 @@
 | SutoLiu AppOpt / JZzz 生态 | 线程模板与 `applist.prop` 格式 | GPL-3.0 |
 | [SukiSU-Ultra](https://github.com/SukiSU-Ultra/SukiSU-Ultra) | UI 风格 | GPL-3.0 |
 | Metric | 界面与引擎线程签名 | — |
+| [likatwt/Kin-Aurora](https://github.com/likatwt/Kin-Aurora/tree/d17541cc3e6e8d691eac8dd59e6062247d1b28a6) | 2026-12-08 审查参考：温区扩容与独立 fd 区间、CPU 实际 OPP 对齐、Mali 回读、FPSGO 原值恢复和卸载监督器识别；在主线重新实现并补宿主回归，未导入其 APK、授权逻辑、平台预设或七拍让位 | Kin 派生代码；保留项目原许可 |
 
 ## 数据
 

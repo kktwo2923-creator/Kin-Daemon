@@ -33,6 +33,7 @@
 #include "Json/string.hpp"
 #include "WindowFocus.hpp"
 #include "NodeValue.hpp"
+#include "NodeWriter.hpp"
 #include "ForegroundCache.hpp"
 #include "ForegroundObservation.hpp"
 #include "PresenceCache.hpp"
@@ -177,6 +178,13 @@ public:
 
     bool FileWriteIfChangedBlocking(const char* filePath, const char* content) noexcept {
         return content && FileWriteIfChangedBlocking(filePath, string_t(content));
+    }
+
+    // 调用方刚读过节点并已决定本次写入。避免再次比较或延迟重试使旧决策失效。
+    bool FileWriteObservedOnce(const char* path, std::string_view value) noexcept {
+        const bool ok = kin::writeExistingNode(path, value).ok();
+        writeStatus_.recordNode(path, ok ? kin::WriteStatus::Written : kin::WriteStatus::Failed);
+        return ok;
     }
 
     void beginWriteBatch() noexcept { writeStatus_.startBatch(); }
