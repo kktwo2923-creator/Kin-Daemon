@@ -14,7 +14,8 @@ struct NodeWriteResult {
 
 // Existing value nodes only: no O_CREAT, O_TRUNC, or writes to invented capabilities.
 inline NodeWriteResult writeExistingNode(const char* path, std::string_view value,
-                                         bool unlockPermissions = false) noexcept {
+                                         bool unlockPermissions = false,
+                                         const struct stat* expectedNode = nullptr) noexcept {
     if (!path || !*path || value.empty()) return {NodeWriteCode::Invalid, EINVAL};
     int flags = O_WRONLY;
 #ifdef O_CLOEXEC
@@ -29,6 +30,20 @@ inline NodeWriteResult writeExistingNode(const char* path, std::string_view valu
         fd = open(path, flags);
     }
     if (fd < 0) return {NodeWriteCode::OpenFailed, errno};
+    if (expectedNode) {
+        struct stat actual{};
+#ifdef _WIN32
+        // The Android identity check is never requested by portable callers.
+        (void)actual;
+        close(fd);
+        return {NodeWriteCode::Mismatch, EINVAL};
+#else
+        if (fstat(fd, &actual) || actual.st_dev != expectedNode->st_dev || actual.st_ino != expectedNode->st_ino) {
+            close(fd);
+            return {NodeWriteCode::Mismatch, EAGAIN};
+        }
+#endif
+    }
     // A sysfs store is a single command. Never retry a partial command as a suffix.
     ssize_t count;
     do { count = write(fd, value.data(), value.size()); } while (count < 0 && errno == EINTR);

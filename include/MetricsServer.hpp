@@ -488,10 +488,7 @@ private:
             std::string type = readOne(tp);
             if (type.empty()) continue;
             for (auto& c : type) c = (char)tolower((unsigned char)c);
-            bool hit = false;
-            for (const char* const* kw = Soc::kThermalKeywords; *kw; ++kw)
-                if (type.find(*kw) != std::string::npos) { hit = true; break; }
-            if (!hit) continue;
+            if (Soc::cpuThermalPriority(type.c_str()) < 0) continue;
             snprintf(vp, sizeof(vp), "/sys/class/thermal/%s/temp", e->d_name);
             std::string t = readOne(vp);
             if (!t.empty()) { best = t; break; }

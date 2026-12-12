@@ -658,6 +658,19 @@ public:
 
     NODISCARD INLINE constexpr auto type() const noexcept { return _type; }
 
+    // Exact numeric lexeme for strict std::from_chars consumers (no unchecked conversion).
+    NODISCARD INLINE constexpr string_view_t number_text() const {
+        if (_type == value_enum::number_ref) {
+            const auto& n = *(string_type const*)(&_impl);
+            return string_view_t(n.begin(), n.end());
+        }
+        if (_type == value_enum::number) {
+            const auto& n = *(string_t const*)(&_impl);
+            return string_view_t(n.begin(), n.end());
+        }
+        return {};
+    }
+
     template <class T>
     NODISCARD INLINE constexpr enable_if_t<is_number_v<T>, T> get() const {
         if (likely(_type == value_enum::number_ref)) {

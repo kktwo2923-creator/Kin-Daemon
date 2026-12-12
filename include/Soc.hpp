@@ -9,6 +9,7 @@
 //   - 默认值面向高通骁龙(8 Elite Gen5 / SM8650 系)。
 //   - 遍历惯例: for (const char* const* pp = Soc::kXxx; *pp; ++pp) { const char* p = *pp; ... }
 #pragma once
+#include <cctype>
 #include <cstring>
 
 namespace Soc {
@@ -84,9 +85,22 @@ namespace Soc {
         "cpu", "apc", "silver", "gold", "prime", "cpuss", nullptr,
     };
 
+    // cpu-hw-trip-0 等上报的是触发阈值，不是实测温度。只认独立 trip 标记（可带序号），
+    // 不按温度值、zone 编号或 Android 的内核调温开关 mode 排除真实 CPU 读数。
+    inline bool thermalTripType(const char* typeLc) {
+        for (auto p = typeLc; (p = std::strstr(p, "trip")); p += 4) {
+            if (p != typeLc && std::isalnum(static_cast<unsigned char>(p[-1]))) continue;
+            const char* end = p + 4;
+            while (*end >= '0' && *end <= '9') ++end;
+            if (!std::isalnum(static_cast<unsigned char>(*end))) return true;
+        }
+        return false;
+    }
+
     // 只有候选数量超过容量时才影响取舍；采样仍以实际读数为准，不作机型推断。
     // 优先保留天玑 cpu-big-* 和常见骁龙 prime/gold 温区；APC/CPUSS 等仍是有效后备。
     inline int cpuThermalPriority(const char* typeLc) {
+        if (thermalTripType(typeLc)) return -1;
         if (std::strstr(typeLc, "prime") || std::strstr(typeLc, "cpu-big")) return 2;
         if (std::strstr(typeLc, "gold")) return 1;
         for (const char* keyword : kThermalKeywords) {

@@ -3,6 +3,7 @@ name=OnePlus V Pro
 versionCode=261204
 version=261203fix
 gameAffinityProtocol=1
+smartTuningProtocol=2
 author=Ktwo
 description=OnePlus V Pro 261203fix · 黑名单跟随全局省电档
 banner=Kin.png

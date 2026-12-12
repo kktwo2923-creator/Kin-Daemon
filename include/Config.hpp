@@ -6,6 +6,7 @@
 #include <cstring>
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <unordered_map>
 #include "Json/string.hpp"
@@ -93,11 +94,12 @@ namespace Config {
         inline int      night_start = 23;     // 夜间窗口起始小时(对齐 ASB night_quiet_hour_start=23)
         inline int      night_end   = 6;      // 夜间窗口结束小时(ASB NIGHT_HOUR_END=6)
         inline int      tick_sec    = 2;      // 决策周期(秒, 亮屏, 默认2同ASB); 息屏自动放宽
-        inline int      learn_rate  = 80;     // 学习率(/1000): dt_alpha×此值/1000(ASB LEARN_RATE_X1000=80)
+        inline int      learn_rate  = 80;     // 0 暂停会话学习；1..1000 为学习速率
+        inline int      learn_progress = -1;  // -1 自动；0..1000 为已有学习信号的手动影响权重
         inline int      drain_high  = 14;     // 亮屏掉电率(%/h) ≥ 此值视为高耗电(学习 +30)
         inline string_t cool_lean;            // 凉爽且低 alpha 时偏好: "performance"=可冲高; 空/其它=最高 balance
         inline string_t charge_lean;          // 充电时偏好: "saver"=充电也不把 alpha 压到 450(充电时也省电); 空=默认(朝均衡)
-        inline int      battery_bias = 0;     // Smart Battery Bias(ASB): 手动把 Smart 往省电推, 直接加到有效 alpha
+        inline std::int64_t battery_bias = 0; // 非负手动偏移，没有 300 或人为上限
                                               //   0=关; 越大越省电、略掉跟手。仅影响 auto/Smart(0..300)。
 
         // ── 会话方向信号 dt 系数(原硬编码经验值, 现可配置; 默认 = ASB 真源码值) ──

@@ -259,6 +259,33 @@ private:
         long long retryAtMs = 0;
         std::vector<int> values;
         kin::OwnedCpuCap dynamicCap;
+        // Bound to the open sysfs object, not just the policy number. Only
+        // preserve a receipt through a gap; never infer one from the target.
+        struct stat identity{};
+        int awaitingKHz = -1;
+        long long awaitingUntil = 0;
+        bool same(const struct stat& node) const {
+            return node.st_ino && node.st_ino == identity.st_ino && node.st_dev == identity.st_dev;
+        }
+        void discardReceipt() {
+            dynamicCap.reset(); awaitingKHz = -1; awaitingUntil = 0; identity = {};
+        }
+        void sample(const struct stat& node, int live, long long when) {
+            if (!same(node)) discardReceipt();
+            identity = node;
+            if (awaitingKHz > 0) {
+                // Deferred ACK: only the first valid sample after an accepted
+                // store can confirm it. No recovery on an actual mismatch.
+                if (when <= awaitingUntil && live == awaitingKHz)
+                    dynamicCap.wroteAndReadBack(awaitingKHz, live);
+                awaitingKHz = -1;
+            }
+            dynamicCap.observed(live);
+        }
+        void awaitReadback(int target, long long when) {
+            awaitingKHz = target;
+            awaitingUntil = when + 15000;
+        }
     } cpuOpp_[Config::kClusterCount];
     // 各簇 cpuinfo_min_freq(kHz) 缓存(硬件固定, 读一次): 供风驰游戏态写硬件地板极限
     int      clusterHwMinKHz_[Config::kClusterCount] = { 0, 0, 0, 0 };
@@ -570,7 +597,8 @@ public:
                 lastMinFreq[cluster].clear();
                 lastMaxFreq[cluster].clear();
                 lastGovernor[cluster].clear();
-                cpuOpp_[cluster].dynamicCap.reset();
+                // A min/governor-only auto prime has no new max owner.
+                if (!MaxFreq.empty()) cpuOpp_[cluster].discardReceipt();
             }
             return;
         }
@@ -636,12 +664,21 @@ public:
         };
         const auto writeMax = [&] {
             if (maxText.empty()) return;
-            const int live = readCpuKHz(maxPath);
-            if (cluster >= 0) cpuOpp_[cluster].dynamicCap.observed(live);
+            struct stat node{};
+            const int live = readCpuMaxNode(maxPath, node);
+            if (live > 0 && cluster >= 0) cpuOpp_[cluster].sample(node, live, nowMs());
             if (live == limits.maxKHz) return;
-            if (cluster >= 0) cpuOpp_[cluster].dynamicCap.reset();
-            if (utils.FileWriteObservedOnce(maxPath, maxText) && cluster >= 0)
-                cpuOpp_[cluster].dynamicCap.wroteAndReadBack(limits.maxKHz, readCpuKHz(maxPath));
+            if (cluster >= 0) cpuOpp_[cluster].discardReceipt();
+            if (utils.FileWriteObservedOnce(maxPath, maxText, live > 0 ? &node : nullptr) &&
+                cluster >= 0 && live > 0) {
+                auto& cache = cpuOpp_[cluster];
+                cache.identity = node;
+                struct stat end{};
+                const int after = readCpuMaxNode(maxPath, end);
+                if (after < 0) cache.awaitReadback(limits.maxKHz, nowMs());
+                else if (cache.same(end)) cache.dynamicCap.wroteAndReadBack(limits.maxKHz, after);
+                else cache.discardReceipt();
+            }
         };
         if (maxFirst) writeMax();
         writeMin();
@@ -2500,6 +2537,19 @@ public:
         return kin::cpuKHz({text.data(), text.size()});
     }
 
+    // Identify the same descriptor we read, not a later lookup of its name.
+    static int readCpuMaxNode(const char* path, struct stat& id) {
+        const int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return -1;
+        char text[48];
+        ssize_t n;
+        do { n = read(fd, text, sizeof(text)); } while (n < 0 && errno == EINTR);
+        const bool ok = n > 0 && n < static_cast<ssize_t>(sizeof(text)) &&
+                        fstat(fd, &id) == 0 && id.st_ino;
+        close(fd);
+        return ok ? kin::cpuKHz({text, static_cast<size_t>(n)}) : -1;
+    }
+
     static bool runningCpuPolicy(int policy, Utils& io) {
         char path[160];
         snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpufreq/policy%d/affected_cpus", policy);
@@ -2510,15 +2560,45 @@ public:
         char maxPath[160], minPath[160];
         snprintf(maxPath, sizeof(maxPath), MaxFreqPath, policy);
         snprintf(minPath, sizeof(minPath), MinFreqPath, policy);
-        int observed = -1;
-        auto read = [&] { return observed = readCpuKHz(maxPath); };
-        // No chmod and no min write here. Only a successful write followed by the
-        // expected readback can later let the FSM relax its own old ceiling.
-        auto write = [&](int value) {
-            if (readCpuKHz(minPath) > value || readCpuKHz(maxPath) != observed) return false;
-            return utils.FileWriteObservedOnce(maxPath, std::to_string(value));
+        auto& cache = cpuOpp_[cluster];
+        struct stat node{};
+        const int live = readCpuMaxNode(maxPath, node);
+        if (expected <= 0) { cache.discardReceipt(); return {kin::CpuCapAction::Invalid, live}; }
+        // A gap is not proof of a new owner. Suspend rather than presenting a
+        // made-up value to the arbiter. A changed inode or positive value still
+        // invalidates the receipt, even when the new value equals today's goal.
+        if (live <= 0) return {kin::CpuCapAction::Unreadable, -1};
+        cache.sample(node, live, nowMs());
+        const int floor = readCpuKHz(minPath);
+        if (floor < 0) return {kin::CpuCapAction::Unreadable, live};
+        bool first = true, accepted = false, replaced = false;
+        auto read = [&] {
+            if (first) { first = false; return live; }
+            struct stat after{};
+            int value = readCpuMaxNode(maxPath, after);
+            // freq_qos changes may arrive on a workqueue after store returns.
+            // Only retry a stale/unavailable ACK, never a different live cap.
+            for (int i = 0; accepted && i < 2 && (value < 0 || value == live); ++i) {
+                if (value > 0 && !cache.same(after)) break;
+                usleep(1000);
+                value = readCpuMaxNode(maxPath, after);
+            }
+            if (value > 0 && !cache.same(after)) { replaced = true; return -1; }
+            return value;
         };
-        return cpuOpp_[cluster].dynamicCap.enforce(expected, readCpuKHz(minPath), read, write, relaxOwned);
+        auto write = [&](int value) {
+            struct stat check{};
+            const int minNow = readCpuKHz(minPath);
+            if (minNow < 0 || minNow > value || readCpuMaxNode(maxPath, check) != live ||
+                !cache.same(check)) return false;
+            accepted = utils.FileWriteObservedOnce(maxPath, std::to_string(value), &node);
+            return accepted;
+        };
+        auto result = cache.dynamicCap.enforce(expected, floor, read, write, relaxOwned);
+        if (replaced) cache.discardReceipt();
+        else if (accepted && (result.readback <= 0 || result.readback == live))
+            cache.awaitReadback(expected, nowMs());
+        return result;
     }
 
     // FSM 直接写各簇频率上限(小核=cluster0, 大核=cluster1, 超大核=cluster2+)。governor 沿用已预置
@@ -2555,7 +2635,8 @@ public:
             kin::CpuCapResult result{kin::CpuCapAction::Unreadable, -1};
             const bool online = runningCpuPolicy(pol, utils);
             if (online) result = checkCpuMax(i, pol, expected, true);
-            else cpuOpp_[i].dynamicCap.reset();
+            // Offline: no read, no write. On re-entry checkCpuMax revalidates
+            // both the live value and node identity before any relaxation.
             autoMode_.setClusterLedger(i, result.attempted ? expected : -1, expected, result.readback,
                                          online, result.action == kin::CpuCapAction::FloorConflict);
         }

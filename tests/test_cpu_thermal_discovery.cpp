@@ -72,6 +72,89 @@ void mtk(Logger& logger) {
     CHECK(nodes.at(zonePath(43, "temp")).opens == 0);
 }
 
+void plk110(Logger& logger) {
+    Controller fixture(logger);
+    auto& ctl = fixture.ctl;
+    for (int cluster = 0; cluster < 2; ++cluster) {
+        const auto id = std::to_string(cluster) + "-";
+        for (int i = 0; i < 2; ++i) {
+            zone((cluster ? 17 : 0) + i, "cpullc-" + id + std::to_string(i), 43);
+            for (int core = 0; core < (cluster ? 2 : 6); ++core)
+                zone((cluster ? 24 : 5) + 2 * core + i,
+                     "cpu-" + id + std::to_string(core) + "-" + std::to_string(i), 43);
+        }
+    }
+    set(zonePath(27, "temp"), "44800\n");
+    zone(55, "cpu-hw-trip-0", 95); zone(56, "cpu-hw-trip-1", 95);
+    zone(60, "shell_front", 33); zone(64, "shell_frame", 33); zone(67, "shell_back", 33);
+    for (int z : {55, 56, 60, 64, 67}) set(zonePath(z, "mode"), "disabled\n");
+
+    const auto cool = ctl.sample();
+    const int td = ctl.thermalDecisionC(cool);
+    std::printf("PLK110: junction=%d skin=%d decision=%d slots=%d\n", cool.tempC, cool.skinC,
+                td, AutoModeThermalTest::cpuSlotsUsed(ctl));
+    CHECK(cool.tempC == 44 && cool.skinC == -1 && td == 44);
+    CHECK(kin::thermalStatus(td, cool.skinC, -1, 0, 0) == "normal");
+    CHECK(AutoModeThermalTest::cpuSlotsUsed(ctl) == 20);
+    for (int z : {55, 56}) CHECK(nodes.at(zonePath(z, "temp")).opens == 0);
+
+    // Real cores corroborate a hot pair even when the raw values match the trip points.
+    zone(26, "cpu-1-1-0", 95); zone(27, "cpu-1-1-1", 95);
+    CHECK(ctl.sample().tempC == 95);
+    set(zonePath(27, "temp"), "96000\n");
+    const auto hot = ctl.sample();
+    CHECK(hot.tempC == 96 && hot.skinC == -1 && ctl.thermalDecisionC(hot) == 96);
+    CHECK(kin::thermalStatus(ctl.thermalDecisionC(hot), hot.skinC, -1, 0, 0) == "critical");
+}
+
+void thermalSources(Logger& logger) {
+    {
+        Controller f(logger);
+        zone(3, "PRIME_HW_TRIP_2", 108);  // mixed casing, no mode, different index and value
+        zone(8, "cpu-trip0", 110);
+        set(zonePath(8, "mode"), "enabled\n");
+        zone(55, "cpu-triple-core", 95);  // not a trip token; mode is not CPU validity
+        set(zonePath(55, "mode"), "disabled\n");
+        CHECK(f.ctl.sample().tempC == -1);  // isolated cold start: reject only once
+        CHECK(f.ctl.sample().tempC == 95 && AutoModeThermalTest::cpuSlotsUsed(f.ctl) == 1);
+    }
+    {
+        Controller f(logger);
+        zone(1, "cpu-hw-trip-0", 63);
+        CHECK(f.ctl.sample().tempC == -1 && AutoModeThermalTest::cpuSlotsUsed(f.ctl) == 0);
+        Config::AutoMode::thermal_path = zonePath(1, "temp").c_str();
+        f.ctl.noteConfigApplied();
+        CHECK(f.ctl.sample().tempC == 63);  // explicit paths bypass auto-discovery
+        Config::AutoMode::thermal_path = "";
+        f.ctl.noteConfigApplied();
+        CHECK(f.ctl.sample().tempC == -1);
+    }
+    {
+        Controller f(logger);
+        zone(5, "skin-msm", 38);
+        zone(60, "shell_front", 42);
+        zone(64, "shell_frame", 33);
+        set(zonePath(64, "mode"), "enabled\n");
+        const auto skin = f.ctl.sample();
+        std::printf("late enabled frame: skin=%d\n", skin.skinC);
+        CHECK(skin.skinC == 33);  // do not blacklist a plausible temperature
+        set(zonePath(64, "mode"), "disabled\n");
+        CHECK(f.ctl.sample().skinC != 33);  // do not retain a disabled anchor
+    }
+    {
+        Controller f(logger);
+        zone(3, "shell_frame", 33);
+        set(zonePath(3, "mode"), " DISABLED\r\n");
+        zone(4, "shell_frame", 70);  // invalid for the skin gate; must not block fallback
+        zone(5, "shell_front", 33);
+        set(zonePath(5, "temp"), "33000junk\n");
+        zone(127, "shell_back", 48);  // no mode file
+        CHECK(f.ctl.sample().skinC == 48);
+        set(zonePath(127, "temp"), "0\n");
+        CHECK(f.ctl.sample().skinC == -1);
+    }
+}
+
 constexpr char kBattery[] = "/sys/class/power_supply/battery/capacity";
 constexpr char kCurrent[] = "/sys/class/power_supply/battery/current_now";
 constexpr char kVoltage[] = "/sys/class/power_supply/battery/voltage_now";
@@ -162,6 +245,8 @@ int main() {
     logger.setLogLevel(off);
     Config::Policy::CpuPolicy[0] = 0;
     mtk(logger);
+    plk110(logger);
+    thermalSources(logger);
     overflowAndSlots(logger);
     std::puts("PASS: MTK/Snapdragon thermal coverage, 24 disjoint slots, override cache invalidation");
 }

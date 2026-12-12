@@ -17,6 +17,7 @@
 // MIT(上游) → GPL-3.0(本项目 Kin) 许可证兼容; 按 MIT 要求保留上述版权与许可声明。
 // 本移植实现 © 2026 Ktwo, 以 GPL-3.0 随 Kin 一并发布。
 #pragma once
+#include "SmartTuning.hpp"
 
 #include "Config.hpp"
 #include "Logger.hpp"
@@ -35,6 +36,8 @@
 #include <mutex>
 #include <cerrno>
 #include <string>
+#include <string_view>
+#include <strings.h>
 #include <utility>
 #include <cstdio>
 #include <dirent.h>
@@ -218,7 +221,12 @@ public:
         processControlFile();   // 处理 reset/export 控制命令(内部限频 ~5s)
         const bool on = (m.screenOn != 0);
         const long now = (long)time(nullptr);
-        nightTick(m.screenOn, now);   // 夜间时段自学(观测屏幕状态变化)
+        nightTick(m.screenOn, now);   // 独立作息模型不受会话学习速率影响
+        if (tuningRate_ == 0) {
+            inSession_ = false;
+            explDir_ = 0; explOffset_ = 0;
+            return;
+        }
         if (on && !inSession_) beginSession(now, m);
         if (inSession_ && on) {
             sessTicks_++;
@@ -243,9 +251,10 @@ public:
         }
     }
 
-    // 计算当前有效 alpha(0..1000, 越大越省电): 分级回退 + 置信门控 + 覆盖层, 并发布遥测。
+    // 有效 alpha 可超出 0..1000；真实频率仍按硬件和安全策略约束。
     // 供离散档决策 decide() 与 FSM 直接调速共用(ASB Smart 的 alpha 即频率插值因子)。
     int alphaFor(const Metrics& m) {
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
         using namespace Config;
         const int bucket = clampi(m.bucket, 0, 11);
 
@@ -254,22 +263,8 @@ public:
         const int alphaRaw = (srcIdx >= 0) ? alphaRaw_[srcIdx] : 500;
         const int conf      = (srcIdx >= 0) ? confOf(srcIdx)   : 0;
 
-        // 置信门控有效缩放(ASB eff_scale)
-        int effScale;
-        if      (conf < ASB_CONF_LOW)  effScale = 250;
-        else if (conf < ASB_CONF_HIGH) effScale = 250 + (350 * (conf - ASB_CONF_LOW)) / (ASB_CONF_HIGH - ASB_CONF_LOW);
-        else                           effScale = 600 + (400 * (conf - ASB_CONF_HIGH)) / (1000 - ASB_CONF_HIGH);
-        effScale = clampi(effScale, 0, 1000);
-        int alpha = 500 + ((alphaRaw - 500) * effScale) / 1000;
-
-        // Smart Battery Bias(ASB): 用户手动把 Smart 往省电推, 直接加到基线 alpha(0=关)。
-        // 在覆盖层之前加, 这样温度/低电等安全覆盖仍能在其之上继续上抬。
-        if (Config::AutoMode::battery_bias > 0)
-            alpha = alpha + Config::AutoMode::battery_bias;
-
-        // 探索扰动(仅本会话、仅当前桶与会话桶一致时施加): 在覆盖层之前, 安全地板仍可上抬钳回。
-        if (explOffset_ != 0 && inSession_ && bucket == sessBucket_)
-            alpha = alpha + explOffset_;
+        const int explore = (inSession_ && bucket == sessBucket_) ? explOffset_ : 0;
+        int alpha = kin::smartTunedAlpha(alphaRaw, conf, tuningProgress_, tuningBias_, explore);
 
         // ── 覆盖层(只上抬 alpha, 安全优先; 强制值同 ASB) ──
         // 夜间安静: 用户可配窗口 [night_start, night_end)(支持跨零点, 如 23→6), 息屏且未充电时强制省电。
@@ -296,7 +291,7 @@ public:
         if (tdA >= 0) {
             if (tdA > AutoMode::warm_temp && tdA < AutoMode::veto_temp) {
                 int span = AutoMode::veto_temp - AutoMode::warm_temp;
-                if (span > 0) alpha = alpha + (150 * (tdA - AutoMode::warm_temp)) / span;
+                if (span > 0) alpha = kin::addSmartAlpha(alpha, (150 * (tdA - AutoMode::warm_temp)) / span);
             }
             if (tdA >= AutoMode::veto_temp) { alpha = maxi(alpha, ASB_VETO_FORCE_ALPHA); vetoFlag = true; }
         }
@@ -305,11 +300,11 @@ public:
         // 热趋势 + App 发热学习(移植 ASB thermal_trend + appheat): 升温快→提前压频(凉爽游戏)
         alpha = applyThermalTrend(alpha, m, vetoFlag);
         // 内存压力(移植 ASB memory_pressure): RAM 吃紧时高频无益, 拉向省电(仅亮屏, 息屏已深睡)
-        if (m.screenOn != 0) alpha = alpha + readMemPressureShift();
+        if (m.screenOn != 0) alpha = kin::addSmartAlpha(alpha, readMemPressureShift());
         // 厂商压频软钳(移植 ASB soft_clamp 语义"降激进"): headroom 可信且软钳时略上抬 alpha(更省、安全方向),
         // 不浪费电去硬拼厂商热钳。主动"对抗/抬频"那一步(anti-clamp 攻击侧)需真机 headroom 验证后再单独启用。
         if (m.headroomValid && m.softClamp && Config::AutoMode::anticlamp_backoff > 0)
-            alpha = alpha + Config::AutoMode::anticlamp_backoff;
+            alpha = kin::addSmartAlpha(alpha, Config::AutoMode::anticlamp_backoff);
         // 不再钳 0..1000: 学习/覆盖可越过两端(可负=比均衡更激进, >1000=比省电包络更省)。
         // 频率端由 AutoFsm::scale() 钳到 [本机最低频, 最高频], 物理边界仍然安全。
 
@@ -380,12 +375,14 @@ public:
         h.addI64(veto_temp); h.addI64(skin_temp); h.addI64(junction_hard_temp);
         h.addI64(low_batt); h.addI64(crit_batt);
         h.addI64(night_start); h.addI64(night_end);
-        h.addI64(learn_rate); h.addI64(drain_high);
+        // A tuning-only change must not reset historical observations or model_samples.
+        // Keep the legacy default fingerprint layout when the knobs were never changed.
+        h.addI64(kin::kDefaultLearnRate); h.addI64(drain_high);
         h.addI64(dt_vhot); h.addI64(dt_hot); h.addI64(dt_drainy); h.addI64(dt_sustained);
         h.addI64(dt_thermal_hit); h.addI64(dt_thermal_hit_skin_cool); h.addI64(dt_clean_cool);
         h.addBool(conf_var_enable); h.addI64(mad_scale); h.addI64(obs_retain_pct);
         h.addBool(auto_battery_enable); h.addBool(night_quiet_enable);
-        h.addI64(battery_bias);
+        h.addI64(kin::kDefaultBatteryBias);  // Preferences do not change the learned evidence.
         h.addStr(cool_lean.c_str()); h.addStr(charge_lean.c_str());
         h.addBool(explore_enable); h.addI64(explore_pct);
         h.addI64(explore_offset); h.addI64(reward_step);
@@ -402,6 +399,7 @@ public:
     void noteConfigApplied() {
         std::lock_guard<std::recursive_mutex> lk(mtx_);
         applyThermalPathConfig();
+        applySmartTuningConfig();
         ensureInit();
         const unsigned long long h = learningConfigHash();
         if (modelMeta_.onConfigApplied(h)) {
@@ -524,6 +522,7 @@ public:
     // FSM 模式下的实时状态(含 FSM 状态名与本 tick 频率上限)
     void writeFsmStatus(const Metrics& m, int alpha, const char* fsmState, int maxL, int maxB,
                         const kin::PolicyDecision& decision, bool fasEngaged, bool romManaged) {
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
         // 状态文件仅供 App 显示(App ~1Hz 轮询)。FAS/游戏档 tick 可达 ~4Hz, 每次都 open+write+close
         // /sdcard(FUSE/sdcardfs)开销大且白白唤醒 → 限到 ~1Hz 写, 与读端节奏对齐。
         {
@@ -562,6 +561,7 @@ public:
             // 这些字段使用固定枚举值，避免把未经校验的外部文本带入状态协议。
             std::string status(buf, (size_t)n);
             status += "schema_version=2\n";
+            status += kin::smartTuningStatusFields(tuningBias_, tuningRate_, tuningProgress_, Config::AutoMode::last_conf.load());
             status += "seq=" + std::to_string(++fsmStatusSeq_) + "\n";
             status += "timestamp=" + std::to_string((long long)time(nullptr)) + "\n";
             status += "owner=kin_daemon\nreason=smart_policy\nevent=steady\n";
@@ -642,9 +642,11 @@ public:
     void writeCapabilities() {
         // Schedule 在加载初始配置后、启动工作线程前调用；后续由 noteConfigApplied 更新。
         applyThermalPathConfig();
+        applySmartTuningConfig();
         mkdir(kAiDir, 0755);
         std::string out;
         out += "schema_version=1\n";
+        out += kin::smartTuningProtocolField();
         out += "timestamp=" + std::to_string((long long)time(nullptr)) + "\n";
         out += "cpu_policy_count=" + std::to_string(Config::kClusterCount) + "\n";
         for (int i = 0; i < Config::kClusterCount; ++i) {
@@ -784,6 +786,14 @@ private:
     // autoModeTask(每2s sample/accountTick)。两者都经 preadFd 命中同一 cachedFd_/fdInit_ 缓存,
     // 无同步则 use-after-close/double-close/写错节点(UB)。递归锁串行化跨线程入口(嵌套 preadFd 安全)。
     std::recursive_mutex mtx_;
+    std::int64_t tuningBias_ = kin::kDefaultBatteryBias;
+    int tuningRate_ = kin::kDefaultLearnRate;
+    int tuningProgress_ = kin::kAutoLearnProgress;
+    void applySmartTuningConfig() {
+        tuningBias_ = Config::AutoMode::battery_bias;
+        tuningRate_ = Config::AutoMode::learn_rate;
+        tuningProgress_ = Config::AutoMode::learn_progress;
+    }
 
     // 守护内部学习文件收进隐藏子目录 .kin/, 减少 /sdcard/Android/Kin 根目录杂乱。
     // App 读的运行数据文件(auto_status/power_log/power_sessions)统一收进 AI/ 子目录(见 kAiDir)。
@@ -840,12 +850,14 @@ private:
     enum Trust { TW_DIRTY = 0, TW_NOISY = 15, TW_PARTIAL = 40, TW_CLEAN = 100 };
 
     friend struct AutoModeThermalTest;  // 主机夹具直接验证采样与 fd 槽
+    friend struct SmartTuningRuntimeTest;
     char thermalNodes_[Soc::kCpuThermalCapacity][64] = {};   // 系统自动探测路径
     std::string thermalOverridePath_;                       // 已应用配置，不在采样线程读取全局字符串
     int  thermalCount_  = 0;
     bool thermalProbed_ = false;
     // 皮肤/外壳温传感器: 按优先级择一【最佳且经校验】的物理 zone(非子串+max), only-if-exists。
     char skinNode_[256] = {};   // 唯一最佳 zone 的 temp 路径; 空=无有效物理外壳传感器
+    int  skinZone_      = -1;   // 仅用于复核已选外壳的 mode
     bool skinProbed_    = false;
     int  skinPrio_      = 99;   // 已绑定 zone 的优先级(仅日志)
     bool stateLoaded_   = false;
@@ -1202,6 +1214,7 @@ private:
     }
 
     void commitSession(long nowSec, int battEnd) {
+        if (tuningRate_ == 0) return;  // Do not update buckets, observation weights, or reward while paused.
         const long dur = nowSec - sessStartSec_;
         // 信任分级(近似 ASB caller-side): 夜间时段=NOISY; 凉爽采样足=CLEAN; 充电/过短=DIRTY; 余=PARTIAL
         const int dp = daypartOfBucket(clampi(sessBucket_, 0, 11));
@@ -1281,7 +1294,7 @@ private:
         }
 
         // 单步 = dt × 学习率/1000(ASB: dt_alpha×LEARN_RATE_X1000/1000), 不再额外封顶
-        const int lr = clampi(Config::AutoMode::learn_rate, 1, 1000);
+        const int lr = tuningRate_;
         const int move = (dt * lr) / 1000;
 
         // ── 探索奖励闭环 + 代价基线 ──
@@ -1307,7 +1320,7 @@ private:
 
         // 学习累积不封顶: 证据可以继续累积(可负/可超 1000), 不在 0/1000 处饱和丢失。
         const int a  = alphaRaw_[bucket];
-        const int na = a + move + rewMove;
+        const int na = kin::saturateSmartAlpha(static_cast<std::int64_t>(a) + move + rewMove);
         alphaRaw_[bucket] = na;
         const int explLog = explDir_;
         explDir_ = 0; explOffset_ = 0;   // 探索仅作用于本会话, 结算后清除
@@ -1365,7 +1378,7 @@ private:
         int hotApp = (appheatScore(curAppHash_, now) >= APPHEAT_HOT_SCORE) ? 1 : 0;
         if (m.charging) hotApp = 2;   // 边充边玩 → 更早介入
         const int bump = trendBumpCalc(c, trendSlopeMcMin_, hotApp);
-        if (bump > 0) alpha = alpha + bump;
+        if (bump > 0) alpha = kin::addSmartAlpha(alpha, bump);
         return alpha;
     }
     static int trendBumpCalc(int c, int slope, int hotApp) {
@@ -2213,26 +2226,48 @@ private:
         }
         return guard.published;
     }
-    // ── ASB v59 皮肤/外壳温 (only-if-exists; 择一最佳物理 zone + 死传感器校验) ──
-    // 校验单个 zone: 三读全同且极端(>90 或 <5)= 呆滞死传感器 → 失效; 否则有效。
-    // 忠实 ASB thermal_sensor_validate: 拒绝合成/卡死传感器, 防虚拟皮肤读虚值把热保护架空。
-    // 必须用一次性非缓存读(readRawLong): preadFd 的 fd 缓存按 slot 不按 path, 探测循环多 zone
-    // 复用同一 slot 会把 fd 钉死在第一个候选上 → 后续候选的"校验"读的全是第一个 zone 的数据。
-    bool validateThermalZone(const char* node) {
-        bool ok; long v1 = readRawLong(node, ok);
-        if (!ok) return false;
-        int c1 = normTemp(v1);
-        if (c1 < 0) return false;
-        long v2 = readRawLong(node, ok); if (!ok) return false;
-        long v3 = readRawLong(node, ok); if (!ok) return false;
-        if (v1 == v2 && v2 == v3 && (c1 > 90 || c1 < 5)) return false;
+    // Android 的 mode 仅表示内核调温开关，不据此丢弃 CPU。外壳可覆盖结温，
+    // 明确 disabled 时保守回退；缺少 mode 的旧设备仍可按温度读数探测。
+    static bool skinDisabled(int zone) {
+        char path[64], buf[32];
+        snprintf(path, sizeof(path), "/sys/class/thermal/thermal_zone%d/mode", zone);
+        const int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        const ssize_t n = read(fd, buf, sizeof(buf));
+        close(fd);
+        if (n <= 0) return false;
+        std::string_view mode(buf, n);
+        while (!mode.empty() && std::isspace((unsigned char)mode.front())) mode.remove_prefix(1);
+        while (!mode.empty() && std::isspace((unsigned char)mode.back())) mode.remove_suffix(1);
+        return mode.size() == 8 && strncasecmp(mode.data(), "disabled", 8) == 0;
+    }
+    // 与热决策可用范围一致；损坏的高优先级节点不能占住有效外壳的位置。
+    static int parseSkinTempC(const char* text, ssize_t n) {
+        if (n <= 0) return -1;
+        char* end;
+        const int c = normTemp(strtol(text, &end, 10));
+        while (end < text + n && std::isspace((unsigned char)*end)) ++end;
+        return end == text + n && c > 5 && c < 70 ? c : -1;
+    }
+    // 探测三读不用 slot 18，避免缓存 fd 钉在首个候选上。
+    static bool validateThermalZone(const char* node) {
+        for (int i = 0; i < 3; ++i) {
+            char buf[64];
+            const int fd = open(node, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return false;
+            const ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (n <= 0) return false;
+            buf[n] = '\0';
+            if (parseSkinTempC(buf, n) < 0) return false;
+        }
         return true;
     }
     // 按 Soc::skinThermalPriority 择【优先级最高且校验通过】的唯一物理外壳 zone。
     // 物理 shell_*(prio1-3)优先于虚拟 skin-msm/virt(prio4); 无有效物理外壳 → skinNode_ 留空(恒 -1)。
     void probeSkinThermal() {
         skinProbed_ = true; skinNode_[0] = '\0'; skinPrio_ = 99;
-        for (int z = 0; z < 60; z++) {
+        for (int z = 0; z < Soc::kCpuThermalZoneLimit; ++z) {
             char tp[256], typ[64];
             snprintf(tp, sizeof(tp), "/sys/class/thermal/thermal_zone%d/type", z);
             int fd = open(tp, O_RDONLY | O_CLOEXEC);
@@ -2244,10 +2279,12 @@ private:
             for (ssize_t i = 0; i < n; i++) typ[i] = (char)tolower((unsigned char)typ[i]);
             int prio = Soc::skinThermalPriority(typ);
             if (prio <= 0 || prio >= skinPrio_) continue;   // 只接受更优先的
+            if (Soc::thermalTripType(typ) || skinDisabled(z)) continue;
             char tempPath[256];
             snprintf(tempPath, sizeof(tempPath), "/sys/class/thermal/thermal_zone%d/temp", z);
             if (!validateThermalZone(tempPath)) continue;   // 死/合成传感器跳过
             snprintf(skinNode_, sizeof(skinNode_), "%s", tempPath);
+            skinZone_ = z;
             skinPrio_ = prio;
             if (prio == 1) break;                            // shell_frame 最佳
         }
@@ -2262,10 +2299,10 @@ private:
     }
     int readSkinTempC() {
         if (!skinProbed_) probeSkinThermal();
-        if (!skinNode_[0]) return -1;
-        bool ok; long raw = readFdLong(18, skinNode_, ok);
-        if (!ok) return -1;
-        return normTemp(raw);
+        if (!skinNode_[0] || skinDisabled(skinZone_)) return -1;
+        char buf[64];
+        const ssize_t n = preadFd(18, skinNode_, buf, sizeof(buf));
+        return parseSkinTempC(buf, n);
     }
     // GPU 占用%(移植 ASB metrics_read_gpu 的 gpu_busy_percentage), 供会话"重载"判定; -1=不可读
     int readGpuBusy() {

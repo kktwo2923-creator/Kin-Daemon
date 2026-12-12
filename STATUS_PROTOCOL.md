@@ -62,6 +62,12 @@ The App must show `stale` when `timestamp` is older than its freshness threshold
 | `model_persist` | token | `ok` / `failed`：最近一次学习状态落盘结果。 |
 | `model_persist_errno` | integer | 落盘失败时的 errno；成功为 0。 |
 | `model_samples` | integer | 本代累计会话样本数（饱和计数）。样本数不代表效果评分。 |
+| `smart_tuning_protocol` | integer | `2`：配套模块支持三项智能参数；App 同时验证 `module.prop` 的 `smartTuningProtocol=2` 与活跃状态。 |
+| `battery_bias` | integer | 非负手动省电偏移；64 位十进制、无 300 业务上限。极大值不回绕，实际频点仍受硬件和原有安全策略约束。 |
+| `learn_rate` | integer | 会话学习速度 `0..1000`，`0` 暂停新增会话学习，不清除已有证据；独立作息学习不受影响。 |
+| `learn_progress` | integer | `-1` 自动，`0..1000` 手动。只改已有学习信号参与决策的权重，不改置信度。 |
+| `learning_weight` | integer | 当前实际使用的权重 `0..1000`。 |
+| `conf_model` | integer | 原学习模型置信度 `0..1000`，独立于手动权重。原 `conf` 字段口径不变。 |
 | `policy<N>_cluster` | integer | 该 policy 对应的内部簇序号。 |
 | `policy<N>_request_khz` | kHz | 本拍向 `scaling_max_freq` 提交的对齐值（-1=本拍未尝试写）。 |
 | `policy<N>_expected_khz` | kHz | 本拍上限对齐到 `scaling_available_frequencies` 后的目标；表缺失时使用原目标。 |

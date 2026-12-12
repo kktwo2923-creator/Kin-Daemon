@@ -3,6 +3,7 @@
 #include "Json/json.h"
 #include "Config.hpp"
 #include "ConfigValidation.hpp"
+#include "SmartTuning.hpp"
 #include "GameThreadAffinity.hpp"
 #include "Logger.hpp"
 #include <stdexcept>
@@ -331,7 +332,7 @@ public:
         AutoMode::thermal_skin_gate = true; AutoMode::skin_temp = 47; AutoMode::junction_hard_temp = 100;
         AutoMode::low_batt = 20; AutoMode::crit_batt = 10;
         AutoMode::night_start = 23; AutoMode::night_end = 6;
-        AutoMode::tick_sec = 2; AutoMode::learn_rate = 80; AutoMode::drain_high = 14;
+        AutoMode::tick_sec = 2; AutoMode::learn_rate = kin::kDefaultLearnRate; AutoMode::learn_progress = kin::kAutoLearnProgress; AutoMode::drain_high = 14;
         AutoMode::cool_lean = ""; AutoMode::charge_lean = ""; AutoMode::battery_bias = 0;
         AutoMode::dt_vhot = 80; AutoMode::dt_hot = 40; AutoMode::dt_drainy = 30;
         AutoMode::dt_sustained = 20; AutoMode::dt_thermal_hit = 100; AutoMode::dt_clean_cool = -60;
@@ -735,13 +736,17 @@ private:
                 readInt (a, "night_start", AutoMode::night_start);
                 readInt (a, "night_end",   AutoMode::night_end);
                 readInt (a, "tick_sec",    AutoMode::tick_sec);
-                readInt (a, "learn_rate",  AutoMode::learn_rate);
+                std::int64_t smartValue = 0;
+                if (kin::readSmartConfigInteger(a["learn_rate"], 0, 1000, smartValue))
+                    AutoMode::learn_rate = static_cast<int>(smartValue);
+                if (kin::readSmartConfigInteger(a["learn_progress"], -1, 1000, smartValue))
+                    AutoMode::learn_progress = static_cast<int>(smartValue);
                 readInt (a, "drain_high",  AutoMode::drain_high);
                 readStr (a, "cool_lean",   AutoMode::cool_lean);
                 readStr (a, "charge_lean", AutoMode::charge_lean);
-                readInt (a, "battery_bias", AutoMode::battery_bias);
-                if (AutoMode::battery_bias < 0)   AutoMode::battery_bias = 0;
-                if (AutoMode::battery_bias > 300) AutoMode::battery_bias = 300;
+                if (kin::readSmartConfigInteger(a["battery_bias"], 0,
+                        std::numeric_limits<std::int64_t>::max(), smartValue))
+                    AutoMode::battery_bias = smartValue;
                 // 会话方向信号 dt 系数(可配置; 缺省保持 ASB 默认值)
                 readInt (a, "dt_vhot",        AutoMode::dt_vhot);
                 readInt (a, "dt_hot",         AutoMode::dt_hot);

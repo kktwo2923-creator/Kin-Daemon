@@ -181,8 +181,9 @@ public:
     }
 
     // 调用方刚读过节点并已决定本次写入。避免再次比较或延迟重试使旧决策失效。
-    bool FileWriteObservedOnce(const char* path, std::string_view value) noexcept {
-        const bool ok = kin::writeExistingNode(path, value).ok();
+    bool FileWriteObservedOnce(const char* path, std::string_view value,
+                               const struct stat* expectedNode = nullptr) noexcept {
+        const bool ok = kin::writeExistingNode(path, value, false, expectedNode).ok();
         writeStatus_.recordNode(path, ok ? kin::WriteStatus::Written : kin::WriteStatus::Failed);
         return ok;
     }
